@@ -45,9 +45,16 @@ pub fn set_compile_cache_dir(dir: Option<PathBuf>) -> bool {
 
 /// Synchronously warm every execution configuration of a component. Returns true for an
 /// existing cache hit, false when code was written. Runs no guest code.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn precompile(manifest: &Manifest, component: &[u8], options: RuntimeOptions) -> Result<bool> {
-    native::precompile(manifest, component, options)
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios")))]
+    {
+        native::precompile(manifest, component, options)
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"))))]
+    {
+        let _ = (manifest, component, options);
+        Err(craft_plugin::HostError::Trap { reason: "component compilation requires a native build".into() })
+    }
 }
 
 /// Runs with an owned host because Wasmtime store data must be `'static`.
