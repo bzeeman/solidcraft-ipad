@@ -6487,7 +6487,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ios"
-version = "0.51.2"
+version = "0.52.0"
 dependencies = [
  "eframe",
  "egui",
@@ -6555,9 +6555,9 @@ dependencies = [
 name = "solidcraft-look"
 version = "0.52.0"
 dependencies = [
- "solidcraft-color",
  "egui",
  "log",
+ "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "tiny-skia",
