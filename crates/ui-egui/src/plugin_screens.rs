@@ -250,7 +250,7 @@ fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios")))]
 fn start(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -312,14 +312,14 @@ fn start(
     Ok(())
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"))))]
 fn start(_: &mut SolveApp, _: &egui::Context, _: &crate::plugins::Plugin, _: &ScreenSpec, _: Option<std::path::PathBuf>) -> Result<(), String> {
     Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]))
 }
 
 /// The worker: start the plugin, then tick it at `rate` while it is shown and not paused. Time it
 /// spends paused or hidden doesn't count. It ends when the window drops its [`Run`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios")))]
 fn run_worker(
     package: solidcraft_engine::plugin::Package,
     file: Option<std::path::PathBuf>,
