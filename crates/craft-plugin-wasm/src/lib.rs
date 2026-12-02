@@ -9,7 +9,7 @@ use std::path::PathBuf;
 mod native;
 
 /// A live screen (`screen@0.1`): one instance the app keeps running on a worker of its own.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios")))]
 pub use native::screen::{ScreenSession, thread_stack_bytes as screen_thread_stack_bytes};
 
 /// Trusted app configuration, separate from the untrusted package's budgets.
