@@ -159,6 +159,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, ProjectionType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, NOZ};
 use crate::nurbs::nurbs_crv::{crv_accel_bound, crv_point_error, crv_speed_bound};
+use crate::profile::profile_scope;
 
 const OP_GCI: &str = "curve::curve::p8::Curve::global_curve_intersect";
 
@@ -791,6 +792,41 @@ fn build_cache<O: SolutionObject>(
     }
 }
 
+/// Whether `curve` goes away between the parameters `a` and `b` (not upstream): its point at
+/// half, or at `0.456789`, of the way from `a` to `b` is farther than twice `dist_tol` from its
+/// points at both. Two solutions within `dist_tol` of one point of the other curve have ends at
+/// most twice that apart, so a point of the curve between them farther than that from both is
+/// a loop away and back: two passes, not one solution found twice. (Two fractions, as a curve
+/// that goes round twice between them is back where it started half way.) Not when `a` and
+/// `b` are the two ends of the curve's whole domain `whole`: a closed curve's start and end are
+/// one point of it, its seam, and a crossing there is one pass named at both ends.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn goes_away_between(
+    k: &Kernel,
+    curve: &Curve,
+    whole: &Extent1d,
+    a: f64,
+    b: f64,
+    dist_tol: f64,
+) -> Result<bool> {
+    if are_same(a.min(b), whole.min()) && are_same(a.max(b), whole.max()) {
+        return Ok(false);
+    }
+    let at_a = curve.evaluate_point(k, a)?;
+    let at_b = curve.evaluate_point(k, b)?;
+    let far = 2.0 * dist_tol + EFF_ZERO * (1.0 + at_a.max_dimension());
+    for f in [0.5, 0.456_789] {
+        let p = curve.evaluate_point(k, a + (b - a) * f)?;
+        if p.distance(at_a) > far && p.distance(at_b) > far {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The stand-in objects of a curve/curve solve whose caller names none: this curve,
 /// the other curve (the same object when `other` is this curve, as upstream's
 /// pointers) and their caches' analytic replacements (reporting the natural
@@ -870,6 +906,60 @@ impl Curve {
             &mut None,
             [None, None],
             0.0,
+            true,
+            [false; 2],
+        )
+    }
+
+    /// Not upstream (#15049): [`Curve::global_curve_intersect`] with a contact tolerance:
+    /// coplanar circles, or a circle and a line in its plane, overlapping past touching by
+    /// less than `contact_tol` touch at one point ([`analytic_curve_intersect`]), as in
+    /// [`Curve::global_curve_intersect_cached_with_zone_tols`]; zero is
+    /// [`Curve::global_curve_intersect`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Curve::global_curve_intersect`].
+    pub(crate) fn global_curve_intersect_in_contact<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        other: &Self,
+        other_interval: &Extent1d,
+        dist_tol: f64,
+        opts: &CurveIntersectOptions<O>,
+        contact_tol: f64,
+    ) -> Result<SolutionArray<O>> {
+        if opts.handles == [None, None] && opts.analytic_handles == [None, None] {
+            let own = operand_handles(self, other);
+            let inner = CurveIntersectOptions {
+                skip_global_coincidence_check: opts.skip_global_coincidence_check,
+                handles: [Some(own[0]), Some(own[1])],
+                analytic_handles: [Some(own[2]), Some(own[3])],
+            };
+            return Ok(self
+                .global_curve_intersect_in_contact(
+                    k,
+                    interval,
+                    other,
+                    other_interval,
+                    dist_tol,
+                    &inner,
+                    contact_tol,
+                )?
+                .without_objects());
+        }
+        self.global_curve_intersect_body(
+            k,
+            interval,
+            other,
+            other_interval,
+            dist_tol,
+            opts,
+            &mut None,
+            &mut None,
+            [None, None],
+            contact_tol,
             true,
             [false; 2],
         )
@@ -1120,6 +1210,7 @@ impl Curve {
         // get target curves' caches (kept in the caller's slots, see
         // `global_curve_intersect_cached`), each at its owner's zone tolerance when the
         // caller resolved one
+        profile_scope!(k, "curve::global_curve_intersect::cached");
         let cache1 = match cache1_slot {
             Some(c) => c,
             slot @ None => slot.insert(build_cache(k, self, h_this, zone_tols[0])?),
@@ -1740,6 +1831,27 @@ impl Curve {
         {
             // don't combine because ThisCurve is closed
             return Ok(false);
+        }
+
+        // Not upstream: two points at one place on either curve are two passes of the other
+        // curve through it when that curve goes away between them. The two tests above see a
+        // closed curve's ends, a tenth of the interval apart or more; a curve that goes round
+        // more than ten times (a circle extended to ten times its length) passes a point once
+        // a turn, nearer together than that, and each pass is a crossing of its own. (A closed
+        // curve's seam, both ends of its whole domain, is one pass.)
+        if curr.solution_type == SolutionType::SingleValue
+            && last.solution_type == SolutionType::SingleValue
+        {
+            if (le1 - cs1).abs() < EFF_ZERO_SQRT
+                && goes_away_between(k, self, this_whole_domain, le0, cs0, dist_tol)?
+            {
+                return Ok(false);
+            }
+            if (le0 - cs0).abs() < EFF_ZERO_SQRT
+                && goes_away_between(k, other, other_whole_domain, le1, cs1, dist_tol)?
+            {
+                return Ok(false);
+            }
         }
 
         // When Solution endPoints touch on either curve - combine solutions.
@@ -4315,6 +4427,7 @@ mod tests {
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::geom::solution_array::ObjectKind;
     use crate::geom::vector3d::Vec3;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
 
@@ -4905,7 +5018,7 @@ mod tests {
         // radius of curvature ρ = (2 / d.x)² / 2 at the top
         let below = Vec3::new(0.0, 0.0, -1e-3);
         let cut = Curve::from(Line::from_points(a + below, b + below, 3));
-        let half = (2.0 * 1e-3 * (2.0 / d.x).powi(2) / 2.0).sqrt();
+        let half = (2.0 * 1e-3 * det::powi(2.0 / d.x, 2) / 2.0).sqrt();
         let crossings = [top + below - half * d, top + below + half * d];
         assert_eq!(run(&cut, &crossings, 1e-5, false).len(), 2);
         // a hair (1e-9) inside the top, with no contact tolerance: the circle rule's zero
@@ -4957,6 +5070,90 @@ mod tests {
                 .collect();
             assert_eq!(points.len(), 1, "ellipse at {e_at}: {points:?}");
             assert!(points[0].distance(top) < 1e-9, "{points:?} vs {top:?}");
+        }
+    }
+
+    /// A circle of radius 5 about the origin going round `turns` times: a rational quadratic
+    /// B-spline of four quarter spans a turn (knot spans of length 1, all inner knots double).
+    fn wound_circle(turns: usize) -> Curve {
+        let r = 5.0;
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        // one turn's quarters: (end point, corner) from angle 0 counterclockwise
+        let quarter = [
+            ([r, 0.0], [r, r]),
+            ([0.0, r], [-r, r]),
+            ([-r, 0.0], [-r, -r]),
+            ([0.0, -r], [r, -r]),
+        ];
+        let n = 4 * turns;
+        let mut cur = allocate_nurb_curve(2 * n, 2, 2 * n + 3).unwrap();
+        let mut pts = Vec::with_capacity(2 * n + 1);
+        for q in 0..n {
+            let (start, corner) = quarter[q % 4];
+            pts.push((start, 1.0));
+            pts.push((corner, w));
+        }
+        pts.push(([r, 0.0], 1.0));
+        for (d, (p, wt)) in cur.cpts_mut().iter_mut().zip(pts) {
+            d.x = p[0] * wt;
+            d.y = p[1] * wt;
+            d.z = 0.0;
+            d.w = wt;
+        }
+        let mut u = vec![0.0; 3];
+        for q in 1..n {
+            u.extend([q as f64; 2]);
+        }
+        u.extend([n as f64; 3]);
+        cur.knots_mut().copy_from_slice(&u);
+        Curve::from(BSplineCurve::from_nurb(cur, 3, false))
+    }
+
+    /// A line that crosses a circle once a turn crosses a curve going round it twelve times
+    /// twelve times, at the circle's point at angle `acos(2 / 5)` each turn (on the line at its
+    /// one point, `y = sqrt(21)`). Every crossing is the same point of the line, and the merge
+    /// of solutions took each next to the one before for the same solution found twice: it
+    /// kept the passes of a closed curve's two ends apart (a tenth of the interval or more),
+    /// but these are a twelfth apart, so one crossing was left (a thickened half disc's trim,
+    /// a half circle extended to ten turns, lost the crossings that bound its edge).
+    #[test]
+    fn a_line_crosses_a_curve_going_round_many_times_once_a_turn() {
+        let k = Kernel::default();
+        let turns = 12;
+        let curve = wound_circle(turns);
+        let ivl = Extent1d::from_min_max(0.0, (4 * turns) as f64);
+        let line = Curve::from(crate::curve::line::Line::from_points(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 10.0, 0.0),
+            3,
+        ));
+        // the curve is the circle: points of it lie at radius 5
+        for i in 0..=480 {
+            let p = curve.evaluate_point(&k, f64::from(i) / 10.0).unwrap();
+            assert!((p.length() - 5.0).abs() < 1e-12, "{p:?}");
+        }
+        for tol in [1e-6, 1.1e-11] {
+            let found = curve
+                .global_curve_intersect(&k, &ivl, &line, &unit(), tol, &opts())
+                .unwrap();
+            let mut params: Vec<f64> = found
+                .as_slice()
+                .iter()
+                .map(|s| s.start.parameters[0])
+                .collect();
+            params.sort_by(f64::total_cmp);
+            assert_eq!(params.len(), turns, "tol {tol:e}: {params:?}");
+            let y = 21.0_f64.sqrt();
+            for (turn, &t) in params.iter().enumerate() {
+                // one crossing in each turn's first quarter, on the line's one crossing point
+                let first_quarter = (4 * turn) as f64;
+                assert!(
+                    t > first_quarter && t < first_quarter + 1.0,
+                    "tol {tol:e}: {params:?}"
+                );
+                let p = curve.evaluate_point(&k, t).unwrap();
+                assert!((p.x - 2.0).abs() < 1e-9 && (p.y - y).abs() < 1e-9, "{p:?}");
+            }
         }
     }
 }

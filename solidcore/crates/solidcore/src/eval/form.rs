@@ -20,7 +20,7 @@
 //! the arcs of its tube. A line is the degree-1 B-spline on its own parameter.
 //!
 //! A face that winds round its axis more than a turn (a thread's flank) has a form of as many
-//! quarters as it winds, up to 64 turns ([`wound_quarters`]): it does not close on itself, and a
+//! quarters as it winds, up to 511 turns ([`wound_quarters`]): it does not close on itself, and a
 //! turn more is four more form parameters.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
@@ -29,6 +29,7 @@
 use super::geometry::{Curve, Frame, Surface};
 use super::vec::VecExt;
 use super::{CurveEval, EvalError, SurfaceEval};
+use crate::math::det;
 use crate::math::Vec3;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
 
@@ -51,11 +52,11 @@ pub fn winds([u, _]: [[f64; 2]; 2]) -> bool {
 /// arc with ends `±π/4` from its bisector and middle weight `cos π/4` has
 /// `tan((ψ − π/4)/2) = tan(π/8)(2u − 1)`.
 fn quarter_u(psi: f64) -> f64 {
-    0.5 * (1.0 + (0.5 * psi - FRAC_PI_8).tan() / FRAC_PI_8.tan())
+    0.5 * (1.0 + det::tan(0.5 * psi - FRAC_PI_8) / det::tan(FRAC_PI_8))
 }
 
 fn quarter_psi(u: f64) -> f64 {
-    2.0 * (((2.0 * u - 1.0) * FRAC_PI_8.tan()).atan() + FRAC_PI_8)
+    2.0 * (det::atan((2.0 * u - 1.0) * det::tan(FRAC_PI_8)) + FRAC_PI_8)
 }
 
 /// The quarter an angle lies in (an angle on a quarter's end lies in the one after it).
@@ -128,8 +129,10 @@ fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
     Some((grid, params(a, grid)))
 }
 
-/// The most quarters a face that winds round its axis may take (64 turns).
-const MAX_WOUND_QUARTERS: usize = 256;
+/// The most quarters a face that winds round its axis may take (511 turns and three quarters):
+/// a form of `n` quarters has `2n + 1` control points along its angle, and the record takes at
+/// most 4096 along a direction.
+pub const MAX_WOUND_QUARTERS: usize = 2047;
 
 /// The quarters of an angle interval of more than a turn (a face that winds round its axis, a
 /// thread's flank), and its domain on them. The form is not closed on itself: its quarters run
@@ -168,8 +171,8 @@ fn arcs_between(a0: f64, a1: f64) -> Option<(Vec<f64>, Vec<([f64; 2], f64)>)> {
     }
     let n = ((span / FRAC_PI_2) - 1e-9).ceil().max(1.0) as usize;
     let phi = span / n as f64;
-    let w = (0.5 * phi).cos();
-    let at = |a: f64| [a.cos(), a.sin()];
+    let w = det::cos(0.5 * phi);
+    let at = |a: f64| [det::cos(a), det::sin(a)];
     let mut pts = Vec::new();
     let mut knots = vec![0.0; 3];
     for k in 0..n {
@@ -222,7 +225,7 @@ fn face_arcs(
         let at = |t: f64| {
             let k = ((t - a0) / phi).floor().clamp(0.0, n - 1.0);
             let psi = (t - a0 - k * phi).clamp(0.0, phi);
-            k + 0.5 * (1.0 + (0.5 * psi - 0.25 * phi).tan() / (0.25 * phi).tan())
+            k + 0.5 * (1.0 + det::tan(0.5 * psi - 0.25 * phi) / det::tan(0.25 * phi))
         };
         return Some((made, [at(a[0]), at(a[1])]));
     }
@@ -233,7 +236,7 @@ fn face_arcs(
 /// Quarter arcs from quarter `q0`, `n` of them: their knot vector (in form parameter) and their
 /// control points (as `(cos, sin)` factors on the unit circle's plane) with weights.
 fn arcs(q0: f64, n: usize) -> (Vec<f64>, Vec<([f64; 2], f64)>) {
-    let at = |a: f64| [a.cos(), a.sin()];
+    let at = |a: f64| [det::cos(a), det::sin(a)];
     let mut pts = Vec::new();
     let mut knots = vec![q0; 3];
     for k in 0..n {
@@ -380,7 +383,7 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
             half_angle,
             ..
         } => {
-            let slope = half_angle.tan();
+            let slope = det::tan(*half_angle);
             (
                 reach(
                     v.iter()
@@ -436,7 +439,7 @@ pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Opti
 pub fn turned(s: &Surface, angle: f64) -> Option<Surface> {
     let turn = |f: &Frame| -> Option<Frame> {
         let (o, x, _, z) = axes(f)?;
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = det::sin_cos(angle);
         let nx = x * cos + z.cross(x) * sin;
         let ny = z.cross(nx);
         Some(Frame {
@@ -537,11 +540,12 @@ pub fn surface_within(
 }
 
 /// The NURBS form of a cylinder or cone face over `domain` (as [`surface_within`]) that winds
-/// round its axis more than a turn (a thread's flank, up to 64 turns): a form that does not
+/// round its axis more than a turn (a thread's flank, up to 511 turns): a form that does not
 /// close on itself, as many quarters as the face winds. `None` for any other surface, and for a
 /// domain of a turn or less ([`winds`]: use [`surface_within`]). Only the STEP reader's winding
 /// path takes this: [`surface`], [`surface_within`] and [`surface_on_own_arcs`] refuse more than
-/// a turn for every form.
+/// a turn for every form. The STEP writer reads the label back off such a form
+/// (`face_surface::wound_label`).
 pub fn wound_surface(
     s: &Surface,
     domain: [[f64; 2]; 2],
@@ -711,7 +715,7 @@ fn surface_on(
             radius_at_origin,
             half_angle,
         } => {
-            let slope = half_angle.tan();
+            let slope = det::tan(*half_angle);
             let homogeneous = net(frame, &line, &|[h, _]| (radius_at_origin + h * slope, h))?;
             Some((
                 Surface::RationalSpline {
@@ -743,7 +747,7 @@ fn surface_on(
         } => {
             let ((v_knots, tube), fv) = face_arcs(v, reach_v, own, false)?;
             // The tube's arcs turned on by its start (a rotation of the control points, exact).
-            let (ts, tc) = tube_start.sin_cos();
+            let (ts, tc) = det::sin_cos(*tube_start);
             let homogeneous = net(frame, &tube, &|[c, s]| {
                 (
                     major_radius + minor_radius * (c * tc - s * ts),
@@ -784,7 +788,7 @@ pub fn on_frame(
     }
     let nx = (fx - z * fx.dot(z)).normalized()?;
     let ny = z.cross(nx);
-    let shift = x.dot(ny).atan2(x.dot(nx));
+    let shift = det::atan2(x.dot(ny), x.dot(nx));
     let relabel = Frame {
         origin: [o.x, o.y, o.z],
         x_axis: [nx.x, nx.y, nx.z],
@@ -835,10 +839,10 @@ pub fn on_tube(
     {
         return None;
     }
-    let (s, cs) = tube_start.sin_cos();
+    let (s, cs) = det::sin_cos(*tube_start);
     let nx = (radial * cs + fz * s).normalized()?;
     let ny = z.cross(nx);
-    let shift = x.dot(ny).atan2(x.dot(nx));
+    let shift = det::atan2(x.dot(ny), x.dot(nx));
     let relabel = Frame {
         origin: [o.x, o.y, o.z],
         x_axis: [nx.x, nx.y, nx.z],
@@ -872,7 +876,7 @@ pub fn tube_on_grid(
     };
     let (_, ax, _, _) = axes(&a)?;
     let (_, bx, by, _) = axes(&b)?;
-    let turn = ax.dot(by).atan2(ax.dot(bx));
+    let turn = det::atan2(ax.dot(by), ax.dot(bx));
     let off = turn - (turn / FRAC_PI_2).round() * FRAC_PI_2;
     Some(off.abs() <= 1e-9)
 }
@@ -1041,8 +1045,16 @@ fn golden_max(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 /// tolerance is a pole too), and its collapsed parameter then bounds nothing. A loop that turns
 /// more than once on poles and runs along a seam both ways turns the way its face's side says
 /// (the loops as the record keeps them, the face on their left in (u, v)), and a seam loop (a
-/// meridian up to a pole and back) spans the whole turn whatever holes the face has. `Ok(None)`
-/// where the label or a boundary point has no parameters; the classifier's refusal is the error.
+/// meridian up to a pole and back) spans the whole turn whatever holes the face has.
+///
+/// A face that goes once round a periodic direction has a box of one period. Where its
+/// boundary is a little more than a period wide (an edge's end lies within its tolerance of the
+/// seam, not on it), the box is the turn between the loop's seam's two uses, or, in a loop
+/// without one, between the two rulings it goes once round between (a strip one turn long):
+/// the face's frame is turned to where its box starts ([`turn_quarters`], [`turned`]), and its
+/// form's seam must lie on the edge along it, on whichever side of that edge the other edges'
+/// ends are. `Ok(None)` where the label or a boundary point has no parameters; the classifier's
+/// refusal is the error.
 pub fn extent(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
@@ -1113,6 +1125,9 @@ fn extent_raw(
     // The most any loop's angle goes back and forth round the axis: its box's width less its net
     // turns.
     let mut back = 0.0_f64;
+    // Where the face's turn round each periodic direction starts: the lower use of its seam, or
+    // the lower of the two rulings it goes once round between.
+    let mut seam: [Option<f64>; 2] = [None; 2];
     for l in loops {
         // A loop is unwrapped from its own first point, so it can come out whole periods away
         // from the loops before it (a hole beside the seam projects to the seam's other side),
@@ -1133,7 +1148,10 @@ fn extent_raw(
         let mut half = false;
         let mut pole_at: Option<([f64; 2], [bool; 2])> = None;
         let mut jumps: Vec<[f64; 2]> = Vec::new();
+        // Each use's own bounds: where they start in `bounds`.
+        let mut starts: Vec<usize> = Vec::new();
         for (c, [t0, t1], forward) in l {
+            starts.push(bounds.len());
             let curve = CurveEval::new(c).ok()?;
             // The point at `t` on the label, a periodic parameter unwrapped next to `near`.
             let at = |t: f64, near: Option<[f64; 2]>| -> Option<[f64; 2]> {
@@ -1380,6 +1398,7 @@ fn extent_raw(
             .collect();
         let last = prev;
         let mut net_turn = 0.0;
+        let mut l_seam: [Option<f64>; 2] = [None; 2];
         for d in 0..2 {
             // A loop of no width round a periodic direction that passes a pole collapsing it
             // runs up a meridian and back down it, a seam: the face it bounds covers the whole
@@ -1410,18 +1429,85 @@ fn extent_raw(
                     net_turn = ix(&e, 0) - ix(&f, 0) + shift;
                 }
             }
+            // A bound where the loop's turns through its poles put it.
+            let placed = |passed: usize, x: f64| {
+                if by_side {
+                    x + turned.get(passed).map_or(0.0, |s| ix(s, d))
+                } else if passed > 0 {
+                    x + shift
+                } else {
+                    x
+                }
+            };
             for &(passed, dd, x) in &bounds {
                 if dd == d {
-                    let x = if by_side {
-                        x + turned.get(passed).map_or(0.0, |s| ix(s, d))
-                    } else if passed > 0 {
-                        x + shift
-                    } else {
-                        x
-                    };
+                    let x = placed(passed, x);
                     *ixm(&mut l_lo, d) = ix(&l_lo, d).min(x);
                     *ixm(&mut l_hi, d) = ix(&l_hi, d).max(x);
                 }
+            }
+            // Where the loop's turn starts. Its seam (an edge it runs along both ways, the two
+            // uses a period apart) bounds the face on both sides, so the face lies between the
+            // two uses. A loop with no seam that goes once round between two rulings or
+            // meridians (uses along one parameter line each, a period apart to rounding: the
+            // two ends of a strip one turn long) lies between those. A loop narrower than a
+            // period (a hole) holds no two uses a period apart.
+            let width = ix(&l_hi, d) - ix(&l_lo, d);
+            if let Some(per) = period
+                .get(d)
+                .copied()
+                .flatten()
+                .filter(|per| width >= per * (1.0 - TURN_ROUNDING))
+            {
+                // Each use's own range.
+                let ranges: Vec<Option<(f64, f64)>> = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, from)| {
+                        let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                        let (low, high) = bounds
+                            .get(*from..to)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b.1 == d)
+                            .map(|b| placed(b.0, b.2))
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                                (lo.min(x), hi.max(x))
+                            });
+                        (low <= high).then_some((low, high))
+                    })
+                    .collect();
+                let range = |k: usize| ranges.get(k).copied().flatten();
+                let mut start: Option<f64> = None;
+                for (i, (c, t, f)) in l.iter().enumerate() {
+                    for (j, (c2, t2, f2)) in l.iter().enumerate().skip(i + 1) {
+                        if !(f != f2 && t == t2 && c == c2) {
+                            continue;
+                        }
+                        let (Some((a, _)), Some((b, _))) = (range(i), range(j)) else {
+                            continue;
+                        };
+                        if ((b - a) / per).round().abs() == 1.0 {
+                            let low = a.min(b);
+                            start = Some(start.map_or(low, |s| s.min(low)));
+                        }
+                    }
+                }
+                if start.is_none() {
+                    let rounding = per * TURN_ROUNDING;
+                    let mut lines: Vec<f64> = ranges
+                        .iter()
+                        .flatten()
+                        .filter(|(low, high)| high - low <= rounding)
+                        .map(|(low, _)| *low)
+                        .collect();
+                    lines.sort_by(f64::total_cmp);
+                    start = lines.iter().copied().find(|a| {
+                        let next = lines.partition_point(|b| *b < a + per - rounding);
+                        lines.get(next).is_some_and(|b| *b <= a + per + rounding)
+                    });
+                }
+                *ixm(&mut l_seam, d) = start;
             }
         }
         if ix(&l_lo, 0) <= ix(&l_hi, 0) {
@@ -1458,6 +1544,9 @@ fn extent_raw(
             };
             *ixm(&mut lo, d) = ix(&lo, d).min(ix(&l_lo, d) + shift);
             *ixm(&mut hi, d) = ix(&hi, d).max(ix(&l_hi, d) + shift);
+            if ix(&seam, d).is_none() {
+                *ixm(&mut seam, d) = ix(&l_seam, d).map(|s| s + shift);
+            }
         }
     }
     // At most one turn round a periodic direction, to rounding; a boundary that never goes round
@@ -1479,6 +1568,13 @@ fn extent_raw(
             *ixm(&mut hi, d) = if span <= 1e-9 * per {
                 ix(&lo, d) + per
             } else if !may_wind || d != 0 || span <= per + room || back <= per + room {
+                // More than a turn wide, the box is the turn between the two edges that bound
+                // it (its seam's two uses, or the two rulings it goes round between): the other
+                // edges' ends lie within their tolerance of those, on either side, and an end a
+                // hair before the seam is no more the face's start than one a hair past it.
+                if let (true, Some(s)) = (span > *per, ix(&seam, d)) {
+                    *ixm(&mut lo, d) = s;
+                }
                 ix(&hi, d).min(ix(&lo, d) + per)
             } else {
                 ix(&hi, d)
@@ -1509,7 +1605,7 @@ fn half_turn(
     if !(near > 0.0) {
         return false;
     }
-    let angle = 2.0 * (reach.max(0.0) / near).min(1.0).asin();
+    let angle = 2.0 * det::asin((reach.max(0.0) / near).min(1.0));
     (0..2).any(|d| {
         let per = ix(&period, d).filter(|p| p.is_finite() && *p > 0.0);
         let (true, Some(per)) = (ix(&collapsed, d), per) else {

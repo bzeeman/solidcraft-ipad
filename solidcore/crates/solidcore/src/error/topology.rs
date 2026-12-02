@@ -101,6 +101,7 @@
 //! | [`TopologyFailure::MergeGaveNoVertex`] | `SM_ERR` |
 //! | [`TopologyFailure::MergedGroupNotOneFace`] | `SM_ERR` |
 //! | [`TopologyFailure::Missing`]         | `SM_ERR_NULL_POINTER`         |
+//! | [`TopologyFailure::NearSingularTrialInvalid`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NewPrimaryNotOnEdge`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NoBrepGiven`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::NoClassifiablePoint`] | `SM_ERR` |
@@ -187,6 +188,7 @@
 //! | [`TopologyFailure::TooFewEdgeuses`] | `SM_ERR` |
 //! | [`TopologyFailure::TooFewSurfaces`] | `SM_ERR_NULL_POINTER` |
 //! | [`TopologyFailure::TooManyOutputSlots`] | `SM_ERR_OUT_OF_MEMORY` |
+//! | [`TopologyFailure::TouchPointNotClassified`] | `SM_ERR` |
 //! | [`TopologyFailure::TrimBoundaryNotBuilt`] | `SM_ERR` |
 //! | [`TopologyFailure::TrimCurveOffEnd`] | `SM_ERR` |
 //! | [`TopologyFailure::UnknownShellType`] | `SM_ERR` |
@@ -206,6 +208,7 @@
 //! | [`TopologyFailure::VertexusesOnDifferentFaces`] | `SM_ERR` |
 //! | [`TopologyFailure::VerticesNotJoinable`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::VerticesShareNoRegion`] | `SM_ERR_NULL_POINTER` |
+//! | [`TopologyFailure::VoidOwnerUndecided`] | `SM_ERR` (not upstream, #17678) |
 //! | [`TopologyFailure::WireEndSqueezed`] | `SM_ERR` |
 //! | [`TopologyFailure::ZeroLengthVector`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::ZeroSurfaceTangent`] | `SM_ERR` |
@@ -594,6 +597,9 @@ pub enum TopologyFailure {
     /// Something the routine needs is missing, as the phrase says (for example "the
     /// edge's curve").
     Missing(&'static str),
+    /// The near-singular affine trial image did not pass the Level 2 body check.
+    /// [`ErrorKind::InvalidInput`].
+    NearSingularTrialInvalid,
     /// The edge use the caller gave as the edge's new primary is not one of the edge's.
     NewPrimaryNotOnEdge,
     /// The caller gave no B-rep. [`ErrorKind::InvalidInput`].
@@ -886,6 +892,10 @@ pub enum TopologyFailure {
         /// A number of slots below this fits.
         fits_below: u64,
     },
+    /// A planar section's touch point (the plane touching a face at a point) could not be
+    /// classified on its face; the classification's error is kept as the cause. Class
+    /// `failed`.
+    TouchPointNotClassified,
     /// The face's oriented trim boundary could not be built; the builder's error is kept as the
     /// cause.
     TrimBoundaryNotBuilt,
@@ -962,6 +972,11 @@ pub enum TopologyFailure {
     /// The two vertices to glue have no region in common: no shell of one is in a region
     /// with a shell of the other. [`ErrorKind::InvalidInput`].
     VerticesShareNoRegion,
+    /// A void part of a shell the Boolean split lies in a region with more than one solid,
+    /// lies directly inside none of them, and a nesting test against one of them was
+    /// unsure: which solid the cavity bounds is not decided, so the region is not
+    /// regrouped on a guess. [`ErrorKind::Unsupported`]; not upstream (#17678).
+    VoidOwnerUndecided,
     /// The edge to squeeze ends a wire at the vertex to delete, so no other edge there can
     /// take the head of the wire's shell. [`ErrorKind::Unsupported`].
     WireEndSqueezed,
@@ -1165,6 +1180,7 @@ impl TopologyFailure {
             | Self::SurfaceNotTransformable { .. }
             | Self::TestVectorZero
             | Self::TooFewEdgeuses { .. }
+            | Self::TouchPointNotClassified
             | Self::TrimBoundaryNotBuilt
             | Self::TrimCurveOffEnd { .. }
             | Self::UnknownShellType { .. }
@@ -1179,6 +1195,7 @@ impl TopologyFailure {
             | Self::VertexuseWithoutVertex
             | Self::VertexusesNotGiven
             | Self::VertexusesOnDifferentFaces
+            | Self::VoidOwnerUndecided
             | Self::WireEndSqueezed
             | Self::ZeroSurfaceTangent => SM_ERR,
             Self::AttributeSlotEmpty
@@ -1225,6 +1242,7 @@ impl TopologyFailure {
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
             | Self::LoopIndexOutOfRange { .. }
+            | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
             | Self::NoCurveGiven
@@ -1250,7 +1268,8 @@ impl TopologyFailure {
 
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::Missing`] for
     /// [`TopologyFailure::Missing`], [`TopologyFailure::RadialFaceWithoutSurface`] and
-    /// [`TopologyFailure::RadialRimWithoutEdge`], [`ErrorKind::InvalidInput`] for
+    /// [`TopologyFailure::RadialRimWithoutEdge`] and [`TopologyFailure::UvTrimCurveNotMade`],
+    /// [`ErrorKind::InvalidInput`] for
     /// [`TopologyFailure::InvalidValue`] and for a check of the caller's arguments, state or
     /// body, [`ErrorKind::Unsupported`] for a kind or configuration the routine does not
     /// handle, [`ErrorKind::NotWithinTolerance`] for a trim curve end off its edge, the
@@ -1261,24 +1280,70 @@ impl TopologyFailure {
         match self {
             Self::AbsorbedCurveAtNoFiniteDistance
             | Self::AllocationFailed
+            | Self::BinormalStaysZero
             | Self::BlendRecordNotProved
+            | Self::CoincidenceUndecided
             | Self::CurveNotApproximated
             | Self::CurvesNotJoined
+            | Self::EdgeNotSplit
+            | Self::EdgeUseNotClassified
             | Self::FaceStitchFailed
+            | Self::FacesNotCopiedOnce
+            | Self::Failed(_)
+            | Self::GatheredBothSides
+            | Self::HitAtRayStart { .. }
+            | Self::Inconsistent(_)
             | Self::InfiniteRegionNotFound
             | Self::IntersectingProtoEdgeEmpty
+            | Self::IsoLineNotMade
+            | Self::JoinedVertexReaches { .. }
             | Self::LoopOrientationUndecided
+            | Self::LoopSplitFaceEarly
+            | Self::LoopSplitNoFace
+            | Self::LoopTooLong { .. }
             | Self::MergeGaveNoVertex { .. }
+            | Self::MergedGroupNotOneFace
+            | Self::NoClassifiablePoint
             | Self::NoFinalVertexAtEnd
             | Self::NoFootOnCurve
             | Self::NoFootOnSeam
+            | Self::NoFootOnSurface
+            | Self::NoInteriorPoint
+            | Self::NoIsoLineCrossesFace
+            | Self::NoMatingCurve
             | Self::NoProjectedCurves
+            | Self::NoRadialCandidate
+            | Self::NoRadialSector
+            | Self::NoRadialSectorBetween
+            | Self::NoSampleOnSurface
+            | Self::NoSectorForNewEdgeuse
+            | Self::NoStepInsideInterval
             | Self::NoTrimmedBSpline
             | Self::NoVertexSector { .. }
             | Self::NotAMatedPair
+            | Self::OutOfMemory(_)
             | Self::OverlapBelowSplitResolution
+            | Self::RadialCapWithoutPlane
+            | Self::RadialRimsNotAnnulus
+            | Self::RadialRimsNotEllipses
+            | Self::RadialRimsOffEndPlane
+            | Self::RadialSweepNotOutward
+            | Self::RayFoundNoRegion
+            | Self::RayHitsAtStart
+            | Self::SeamSplitFailed
+            | Self::SectionPlaneNotMade
+            | Self::SheetReoriented
+            | Self::ShellSideUndecided { .. }
+            | Self::SideUndecided { .. }
             | Self::SplitDefinitionNotAdded
-            | Self::SurfaceCacheNotMade => ErrorKind::Failed,
+            | Self::SteppedOffFace
+            | Self::SteppedOutsideUvDomain
+            | Self::SurfaceCacheNotMade
+            | Self::TestVectorZero
+            | Self::TouchPointNotClassified
+            | Self::TrimBoundaryNotBuilt
+            | Self::UvTrimCurvesNotMade
+            | Self::ZeroSurfaceTangent => ErrorKind::Failed,
             Self::AttributeSlotEmpty
             | Self::BrepSideNotOneOrTwo { .. }
             | Self::CacheTargetNotBrep
@@ -1319,6 +1384,7 @@ impl TopologyFailure {
             | Self::FaceWithoutUses
             | Self::HitNotOnBoundary
             | Self::InfiniteRegionNotFirst
+            | Self::InvalidValue(_)
             | Self::LaminaNeighbourBound
             | Self::LoopEdgeNotLamina
             | Self::LoopIndexOutOfRange { .. }
@@ -1330,6 +1396,7 @@ impl TopologyFailure {
             | Self::LoopWithoutNormal
             | Self::LoopsMisoriented
             | Self::LoopsNotClosedOrPlanar { .. }
+            | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
             | Self::NoCurveGiven
@@ -1401,15 +1468,22 @@ impl TopologyFailure {
             | Self::SurfaceWithoutNurbs { .. }
             | Self::UnorientedLoopsOnNonG1Surface
             | Self::VertexLoopInSharedFace
+            | Self::VoidOwnerUndecided
             | Self::WireEndSqueezed => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::StageFailed,
+            // the one kind still read from a status: the drop's own, which it records with
+            // statuses of several kinds (#21871)
+            Self::DropFailed { status } => ErrorKind::of_status(*status),
             Self::EdgeEndOffVertex { .. } | Self::TrimCurveOffEnd { .. } => {
                 ErrorKind::NotWithinTolerance
             }
             Self::FaceNotMade { class }
             | Self::MatrixNotDecomposed { class }
             | Self::NoPlaneThroughCurves { class } => *class,
-            _ => ErrorKind::of_status(self.comparison_status()),
+            Self::Missing(_)
+            | Self::RadialFaceWithoutSurface
+            | Self::RadialRimWithoutEdge
+            | Self::UvTrimCurveNotMade => ErrorKind::Missing,
         }
     }
 }
@@ -1635,6 +1709,9 @@ impl core::fmt::Display for TopologyFailure {
                 f.write_str("merged faces that do not leave exactly one face")
             }
             Self::Missing(what) => write!(f, "{what} is missing"),
+            Self::NearSingularTrialInvalid => {
+                f.write_str("near-singular transform would produce an invalid body")
+            }
             Self::NewPrimaryNotOnEdge => {
                 f.write_str("the new primary edge use is not one of the edge's")
             }
@@ -1823,6 +1900,9 @@ impl core::fmt::Display for TopologyFailure {
                 f,
                 "{asked} curve output slots were asked for; fewer than {fits_below} fit"
             ),
+            Self::TouchPointNotClassified => {
+                f.write_str("the section's touch point could not be classified on its face")
+            }
             Self::TrimBoundaryNotBuilt => {
                 f.write_str("the face's trim boundary could not be built")
             }
@@ -1878,6 +1958,9 @@ impl core::fmt::Display for TopologyFailure {
                 f.write_str("the vertices are the same, apart, not in the B-rep or share an edge")
             }
             Self::VerticesShareNoRegion => f.write_str("the vertices share no region"),
+            Self::VoidOwnerUndecided => f.write_str(
+                "a cavity touches more than one solid, and the nesting tests do not decide which                  solid it belongs to",
+            ),
             Self::WireEndSqueezed => {
                 f.write_str("the edge to squeeze ends its wire at the vertex to delete")
             }
@@ -1925,6 +2008,70 @@ mod tests {
     use crate::error::SM_ERR_OUTSIDE_OF_DOMAIN;
     use crate::topology::VertexuseId;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn topology_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (TopologyFailure::BinormalStaysZero, ErrorKind::Failed),
+            (TopologyFailure::CoincidenceUndecided, ErrorKind::Failed),
+            (TopologyFailure::EdgeNotSplit, ErrorKind::Failed),
+            (TopologyFailure::EdgeUseNotClassified, ErrorKind::Failed),
+            (TopologyFailure::FacesNotCopiedOnce, ErrorKind::Failed),
+            (TopologyFailure::Failed("x"), ErrorKind::Failed),
+            (TopologyFailure::GatheredBothSides, ErrorKind::Failed),
+            (TopologyFailure::Inconsistent("x"), ErrorKind::Failed),
+            (TopologyFailure::InvalidValue("x"), ErrorKind::InvalidInput),
+            (TopologyFailure::IsoLineNotMade, ErrorKind::Failed),
+            (
+                TopologyFailure::JoinedVertexReaches {
+                    needed: 1e-3,
+                    fits_below: Some(1e-4),
+                },
+                ErrorKind::Failed,
+            ),
+            (TopologyFailure::LoopSplitFaceEarly, ErrorKind::Failed),
+            (TopologyFailure::LoopSplitNoFace, ErrorKind::Failed),
+            (TopologyFailure::MergedGroupNotOneFace, ErrorKind::Failed),
+            (TopologyFailure::Missing("x"), ErrorKind::Missing),
+            (TopologyFailure::NoClassifiablePoint, ErrorKind::Failed),
+            (TopologyFailure::NoFootOnSurface, ErrorKind::Failed),
+            (TopologyFailure::NoInteriorPoint, ErrorKind::Failed),
+            (TopologyFailure::NoIsoLineCrossesFace, ErrorKind::Failed),
+            (TopologyFailure::NoMatingCurve, ErrorKind::Failed),
+            (TopologyFailure::NoRadialCandidate, ErrorKind::Failed),
+            (TopologyFailure::NoRadialSector, ErrorKind::Failed),
+            (TopologyFailure::NoRadialSectorBetween, ErrorKind::Failed),
+            (TopologyFailure::NoSampleOnSurface, ErrorKind::Failed),
+            (TopologyFailure::NoSectorForNewEdgeuse, ErrorKind::Failed),
+            (TopologyFailure::NoStepInsideInterval, ErrorKind::Failed),
+            (TopologyFailure::OutOfMemory("x"), ErrorKind::Failed),
+            (TopologyFailure::RadialCapWithoutPlane, ErrorKind::Failed),
+            (
+                TopologyFailure::RadialFaceWithoutSurface,
+                ErrorKind::Missing,
+            ),
+            (TopologyFailure::RadialRimWithoutEdge, ErrorKind::Missing),
+            (TopologyFailure::RadialRimsNotAnnulus, ErrorKind::Failed),
+            (TopologyFailure::RadialRimsNotEllipses, ErrorKind::Failed),
+            (TopologyFailure::RadialRimsOffEndPlane, ErrorKind::Failed),
+            (TopologyFailure::RadialSweepNotOutward, ErrorKind::Failed),
+            (TopologyFailure::RayFoundNoRegion, ErrorKind::Failed),
+            (TopologyFailure::RayHitsAtStart, ErrorKind::Failed),
+            (TopologyFailure::SeamSplitFailed, ErrorKind::Failed),
+            (TopologyFailure::SectionPlaneNotMade, ErrorKind::Failed),
+            (TopologyFailure::SheetReoriented, ErrorKind::Failed),
+            (TopologyFailure::SteppedOffFace, ErrorKind::Failed),
+            (TopologyFailure::SteppedOutsideUvDomain, ErrorKind::Failed),
+            (TopologyFailure::TestVectorZero, ErrorKind::Failed),
+            (TopologyFailure::TouchPointNotClassified, ErrorKind::Failed),
+            (TopologyFailure::TrimBoundaryNotBuilt, ErrorKind::Failed),
+            (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Missing),
+            (TopologyFailure::UvTrimCurvesNotMade, ErrorKind::Failed),
+            (TopologyFailure::ZeroSurfaceTangent, ErrorKind::Failed),
+        ]);
+    }
 
     #[test]
     fn topology_failures_keep_the_status_kind_and_entity_of_the_upstream_they_replace() {
@@ -2116,6 +2263,7 @@ mod tests {
                 K::Unsupported,
             ),
             (TopologyFailure::FaceWithoutEdges, SM_ERR, K::Unsupported),
+            (TopologyFailure::VoidOwnerUndecided, SM_ERR, K::Unsupported),
             (TopologyFailure::WireEndSqueezed, SM_ERR, K::Unsupported),
             (
                 TopologyFailure::TrimCurveOffEnd {
@@ -2744,6 +2892,11 @@ mod tests {
             (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
+                SM_ERR,
+                ErrorKind::Failed,
+            ),
+            (
+                TopologyFailure::TouchPointNotClassified,
                 SM_ERR,
                 ErrorKind::Failed,
             ),

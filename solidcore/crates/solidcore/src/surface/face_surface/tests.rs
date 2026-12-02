@@ -1,6 +1,8 @@
 use super::*;
 use crate::eval::{Curve, Frame};
 use crate::geom::vector2d::Point2;
+use crate::math::det;
+use crate::surface::from_parameters::plane_axes_square;
 use core::f64::consts::PI;
 
 fn k() -> Kernel {
@@ -48,7 +50,7 @@ fn on_cylinder(k: &Kernel, f: &FaceSurface, r: f64) {
         (0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y)),
     ] {
         let p = f.surface.evaluate_point(k, Point2::new(u, v)).unwrap();
-        assert!((p.x.hypot(p.y) - r).abs() <= 1e-14 * 16.0, "{p:?}");
+        assert!((det::hypot(p.x, p.y) - r).abs() <= 1e-14 * 16.0, "{p:?}");
     }
 }
 
@@ -358,7 +360,7 @@ fn a_plane_a_little_off_square_goes_back_square() {
     use crate::geom::vector3d::Vec3;
     use crate::surface::plane::Plane;
     let k = k();
-    let (s, c) = 15f64.to_radians().sin_cos();
+    let (s, c) = det::sin_cos(15f64.to_radians());
     let dom = Extent2d::from_bounds(-3.0, -1.0, 4.0, 2.0);
     let plane = Plane::new(
         Vec3::new(10010.0, 9997.58, 10.0),
@@ -401,7 +403,7 @@ fn a_plane_a_little_off_square_goes_back_square() {
         );
     }
     // a plane already square keeps its axes to the bit
-    let (sn, cs) = 15f64.to_radians().sin_cos();
+    let (sn, cs) = det::sin_cos(15f64.to_radians());
     let square = Plane::new(
         Vec3::new(10010.0, 9997.58, 10.0),
         Vec3::new(cs, sn, 0.0),
@@ -466,6 +468,86 @@ fn degenerate_cone_and_torus_faces_go_round_with_their_label() {
     }
 }
 
+/// A torus label stands on a form that shows a short arc of its tube: the floor of a tooth
+/// space a round cutter leaves, with the form the revolve that makes it leaves (one rational
+/// quadratic arc of the tube, a degree or less of a tube of radius 13.725 about a circle of
+/// radius 38.725, swept a quarter turn). The face is that torus, with the label's own
+/// numbers, both ways. So short an arc does not fix the tube's circle, so the kernel found no
+/// torus in the form, the label had no parametrisation to stand on, and the face became its
+/// exact NURBS. (The form the kernel itself makes for a label, `form::surface`, lies on the
+/// frame's quarter grid and shows a quarter of the tube at least.)
+#[test]
+fn a_torus_label_stands_on_a_short_arc_of_its_tube() {
+    let k = k();
+    // a frame off the origin and tilted off every axis
+    let axis = Vec3::new(1.0, 2.0, 3.0);
+    let axis = axis * (1.0 / axis.length());
+    let ex = Vec3::new(3.0, -1.0, 0.0);
+    let ex = ex - axis * ex.dot(axis);
+    let ex = ex * (1.0 / ex.length());
+    let ey = axis.cross(ex);
+    let origin = Vec3::new(12.5, -7.25, 40.0);
+    let (major, minor) = (38.725, 13.725);
+    let label = Record::Torus {
+        frame: Frame {
+            origin: [origin.x, origin.y, origin.z],
+            x_axis: [ex.x, ex.y, ex.z],
+            y_axis: [ey.x, ey.y, ey.z],
+        },
+        major_radius: major,
+        minor_radius: minor,
+        tube_start: 0.0,
+    };
+    let quarter = PI / 4.0;
+    for arc_deg in [1.2_f64, 0.3, 0.1, 0.05] {
+        // the tube's arc about its inner equator, the sweep from the frame's x to its y
+        let half = (0.5 * arc_deg).to_radians();
+        let homogeneous: Vec<Vec<[f64; 4]>> = (0..3)
+            .map(|i| {
+                let u = f64::from(i) * quarter;
+                let wu = if i == 1 { det::cos(quarter) } else { 1.0 };
+                let radial = (ex * det::cos(u) + ey * det::sin(u)) * (1.0 / wu);
+                (0..3)
+                    .map(|j| {
+                        let v = PI + (f64::from(j) - 1.0) * half;
+                        let wv = if j == 1 { det::cos(half) } else { 1.0 };
+                        let p = origin
+                            + radial * (major + minor * det::cos(v) / wv)
+                            + axis * (minor * det::sin(v) / wv);
+                        let w = wu * wv;
+                        [p.x * w, p.y * w, p.z * w, w]
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = Record::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        let d = [[0.0, 1.0], [0.0, 1.0]];
+        let f = face_surface(&k, &label, Some(&net), d, &[]).unwrap();
+        assert!(
+            matches!(f.surface.kind(), SurfaceKind::Torus(_)),
+            "{arc_deg} degrees: {:?}",
+            f.surface.kind()
+        );
+        let r = record_face(&k, &f.surface, &f.uv_domain).unwrap();
+        assert_eq!(
+            (&r.surface, r.nurbs.as_ref()),
+            (&label, Some(&net)),
+            "{arc_deg} degrees"
+        );
+        let back = face_surface(&k, &r.surface, r.nurbs.as_ref(), r.domain, &[]).unwrap();
+        assert_eq!(
+            record_face(&k, &back.surface, &back.uv_domain).unwrap(),
+            r,
+            "{arc_deg} degrees"
+        );
+    }
+}
+
 /// The kernel's own check of a face surface, at every level: the failed reports as
 /// `(reporting type, test number, message)`.
 fn check_failures(k: &Kernel, s: &Surface) -> Vec<(i64, u64, String)> {
@@ -519,7 +601,7 @@ fn a_label_with_its_origin_elsewhere_on_the_axis_passes_the_kernels_check() {
                 },
                 Record::Cone {
                     frame: at(h),
-                    radius_at_origin: 5.0 + h * 0.25_f64.tan(),
+                    radius_at_origin: 5.0 + h * det::tan(0.25_f64),
                     half_angle: 0.25,
                 },
             ),
@@ -554,4 +636,168 @@ fn plane_axes_that_cannot_be_squared_are_refused() {
     let y = square_plane_axis(x, Vec3::new(1e-13, 1.0, 0.0)).unwrap();
     assert!(plane_axes_square(x, y));
     assert!((y.length() - 1.0).abs() <= 1e-15 && y.z == 0.0, "{y:?}");
+}
+
+/// The form of `label` over `turns` turns from angle `from`, heights 0 to 3 ([`form::wound_surface`]).
+fn wound(label: &Record, from: f64, turns: f64) -> (Record, [[f64; 2]; 2]) {
+    form::wound_surface(label, [[from, from + turns * 2.0 * PI], [0.0, 3.0]], 0.0).unwrap()
+}
+
+fn far_frame() -> Frame {
+    Frame {
+        origin: [2.0e6, -30.0, 7.0],
+        x_axis: [0.6, 0.8, 0.0],
+        y_axis: [-0.8, 0.6, 0.0],
+    }
+}
+
+/// #17080: a thread's crest is a cylinder face that winds round its axis more than a turn, on
+/// the form that runs on a quarter a span (2.75 turns: 11 spans). One turn's proof refuses it
+/// ([`analytic_label`]); a turn at a time it is its cylinder, with the label's own numbers:
+/// the radius 3 and the axis are read off control points that are the label's to a rounding
+/// (the bound here is 16 ulps of the largest coordinate, not a fit), at the origin and 2e6 away.
+#[test]
+fn a_wound_cylinder_form_is_labelled_its_cylinder() {
+    let k = k();
+    for (f, size) in [(frame(), 3.0), (far_frame(), 2.0e6)] {
+        let label = Record::Cylinder {
+            frame: f.clone(),
+            radius: 3.0,
+        };
+        let (net, d) = wound(&label, -2.0 * PI, 2.75);
+        assert_eq!(d[0], [-4.0, 7.0]);
+        assert!(analytic_label(&k, &net, d).unwrap().is_none());
+        let Some(Record::Cylinder { frame: got, radius }) = wound_label(&k, &net, d).unwrap()
+        else {
+            panic!("not labelled a cylinder");
+        };
+        let room = 16.0 * f64::EPSILON * size;
+        assert!((radius - 3.0).abs() <= room, "{radius}");
+        // the axis is the label's: the same line (the origin may stand elsewhere on it)
+        let z = |f: &Frame| {
+            let (x, y) = (f.x_axis, f.y_axis);
+            [
+                x[1] * y[2] - x[2] * y[1],
+                x[2] * y[0] - x[0] * y[2],
+                x[0] * y[1] - x[1] * y[0],
+            ]
+        };
+        let (z0, z1) = (z(&f), z(&got));
+        for (a, b) in z0.iter().zip(z1) {
+            assert!((a - b).abs() <= 16.0 * f64::EPSILON, "{z1:?}");
+        }
+        let off = [0, 1, 2].map(|i| got.origin[i] - f.origin[i]);
+        let along: f64 = off.iter().zip(z0).map(|(a, b)| a * b).sum();
+        for (o, zc) in off.iter().zip(z0) {
+            assert!((o - along * zc).abs() <= room, "{:?}", got.origin);
+        }
+    }
+}
+
+/// A cone that winds (a tapered thread's crest) is labelled its cone the same way, and a form
+/// that starts off the frame's first quarter (three quarters round, 1.5 turns) as well.
+#[test]
+fn a_wound_cone_form_is_labelled_its_cone() {
+    let k = k();
+    let label = Record::Cone {
+        frame: frame(),
+        radius_at_origin: 3.0,
+        half_angle: 0.2,
+    };
+    let (net, d) = wound(&label, 0.0, 2.25);
+    let Some(Record::Cone {
+        radius_at_origin,
+        half_angle,
+        ..
+    }) = wound_label(&k, &net, d).unwrap()
+    else {
+        panic!("not labelled a cone");
+    };
+    assert!(
+        (radius_at_origin - 3.0).abs() <= 16.0 * f64::EPSILON * 4.0,
+        "{radius_at_origin}"
+    );
+    assert!(
+        (half_angle - 0.2).abs() <= 16.0 * f64::EPSILON,
+        "{half_angle}"
+    );
+    let cylinder = Record::Cylinder {
+        frame: frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&cylinder, 1.5 * PI, 1.5);
+    assert!(matches!(
+        wound_label(&k, &net, d).unwrap(),
+        Some(Record::Cylinder { .. })
+    ));
+}
+
+/// What is not a cylinder that winds is not labelled one: a wound form with one control point a
+/// micrometre off (in its first turn, and in its last), and a form of one turn, which is
+/// [`analytic_label`]'s to prove.
+#[test]
+fn a_wound_form_with_a_control_point_moved_is_not_labelled() {
+    let k = k();
+    let label = Record::Cylinder {
+        frame: frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&label, -2.0 * PI, 2.75);
+    for row in [1, 21] {
+        let mut moved = net.clone();
+        let Record::RationalSpline { homogeneous, .. } = &mut moved else {
+            panic!("not a rational spline");
+        };
+        let w = homogeneous[row][0][3];
+        homogeneous[row][0][0] += 1e-6 * w;
+        assert!(wound_label(&k, &moved, d).unwrap().is_none(), "row {row}");
+    }
+    let (turn, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 3.0]]).unwrap();
+    assert!(wound_label(&k, &turn, d).unwrap().is_none());
+    assert!(analytic_label(&k, &turn, d).unwrap().is_some());
+}
+
+/// The pieces the proof is run on are the form itself: cut after every four spans (2.75 turns:
+/// pieces of 4, 4 and 3 quarters that meet at whole quarters), each piece's points are the
+/// form's at the same parameters, bit for bit, at its ends and inside each of its spans. A form
+/// of one turn, and one that is not rational, has no pieces.
+#[test]
+fn a_wound_forms_pieces_are_the_form_over_their_spans() {
+    let k = k();
+    let label = Record::Cylinder {
+        frame: far_frame(),
+        radius: 3.0,
+    };
+    let (net, d) = wound(&label, -2.0 * PI, 2.75);
+    let (whole, _) = spline(&k, &net, d).unwrap();
+    let pieces = turn_pieces(&net, d[1]).unwrap();
+    let boxes: Vec<[f64; 2]> = pieces.iter().map(|(_, b)| b[0]).collect();
+    assert_eq!(boxes, [[-4.0, 0.0], [0.0, 4.0], [4.0, 7.0]]);
+    for (piece, b) in &pieces {
+        assert_eq!(b[1], d[1]);
+        let (part, _) = spline(&k, piece, *b).unwrap();
+        let [u0, u1] = b[0];
+        let steps = 8 * (u1 - u0) as usize;
+        for i in 0..=steps {
+            let u = u0 + (u1 - u0) * i as f64 / steps as f64;
+            for v in [0.0, 1.25, 3.0] {
+                let uv = Point2::new(u, v);
+                let (a, b) = (
+                    part.evaluate_point(uv).unwrap(),
+                    whole.evaluate_point(uv).unwrap(),
+                );
+                assert_eq!([a.x, a.y, a.z], [b.x, b.y, b.z], "u {u} v {v}");
+            }
+        }
+    }
+    let (turn, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 3.0]]).unwrap();
+    assert!(turn_pieces(&turn, d[1]).is_none());
+    let flat = Record::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: (0..6)
+            .map(|i| vec![[f64::from(i), 0.0, 0.0], [f64::from(i), 1.0, 0.0]])
+            .collect(),
+    };
+    assert!(turn_pieces(&flat, [0.0, 1.0]).is_none());
 }

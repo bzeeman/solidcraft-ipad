@@ -4,15 +4,24 @@
 //! loop of a planar support. Its straight-edged faces and the attachment polygon
 //! bound a convex polyhedron on the support's outward side. If two opposite exposed
 //! supporting planes have crossed in the offset, their material halfspaces have
-//! empty intersection. No cavity reaches the branch: its offset faces AND its
-//! attachment loop disappear. Removing only the faces would leave a hole.
+//! empty intersection, or meet only on one plane (inset by exactly half the branch's
+//! width), where their common part has no volume. No cavity reaches the branch: its
+//! offset faces AND its attachment loop disappear. Removing only the faces would leave
+//! a hole.
 //!
 //! This is a halfspace contradiction certificate, not a winding/area test: reversing
 //! two dimensions preserves a loop's orientation. It implements the empty-cell event
 //! of the mitred construction (Rossignac and Requicha, 1986, solid offsetting as a set
 //! operation; see docs/offset-and-shell.md). It does not approximate ball erosion.
-//! Opposite normals must agree exactly; the source cell is reconstructed from exact plane
-//! intersections, and crossing inequalities enclose the actual offset definitions. An unproved certificate makes no topology decision.
+//! Opposite normals must agree within the angular tolerance; the source cell is
+//! reconstructed from exact plane intersections, and the crossing is a Farkas certificate on
+//! that cell, decided exactly from the actual offset definitions (each sheet's stored origin
+//! and axes), so a branch turned by a rotation whose cosines round is decided as it is
+//! unturned. An unproved certificate makes no topology decision.
+//! A branch that is not convex but is made of columns along one direction (every face, and
+//! the support, facing along it or running along it: a stepped pad) is certified the same way
+//! on the hull of its vertices, pairing only the faces that face along that direction
+//! (`columns_are_empty`).
 //! General infeasible cells without an opposite-plane certificate remain open work.
 //!
 //! Deviations: no recursion; component walks visit each source face at most once.
@@ -23,13 +32,13 @@ use std::collections::BTreeSet;
 
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
-use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::CurveKind;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::brep_is_manifold_solid;
+use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
@@ -48,25 +57,6 @@ fn missing(what: &'static str) -> SolidError {
 struct Halfspace {
     origin: Point3,
     outward: Vec3,
-}
-
-/// Dot product with the plane's normal, enclosing coordinate subtraction as well.
-/// Exact zero terms stay zero (equal coordinates or a zero coefficient); no epsilon
-/// is used to decide whether a point lies on a coordinate plane.
-fn side(plane: Halfspace, point: Point3) -> Ivl {
-    let mut sum = Ivl::from(0.0);
-    for (p, o, n) in [
-        (point.x, plane.origin.x, plane.outward.x),
-        (point.y, plane.origin.y, plane.outward.y),
-        (point.z, plane.origin.z, plane.outward.z),
-    ] {
-        if p == o || n == 0.0 {
-            continue;
-        }
-        let term = Ivl::from(p).sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n));
-        sum = sum.add_ulp(term);
-    }
-    sum
 }
 
 fn plane_of(b: &Brep, f: FaceId) -> Result<Option<Halfspace>> {
@@ -99,7 +89,14 @@ fn plane_of(b: &Brep, f: FaceId) -> Result<Option<Halfspace>> {
     {
         return Ok(None);
     }
-    if !cell::normal_defines_plane(normal, plane.position().x_axis(), plane.position().y_axis()) {
+    // Not upstream (#25012): the stored normal is the plane's own where it lies along the axes'
+    // normal within the angular tolerance and on the same side. A face whose frame was rounded
+    // (turned by a rotation whose cosines round, or the cap of a cylinder at some sizes) has a
+    // normal that is not exactly square to its axes; the exact test left its branch out of the
+    // certificate at some sizes and places and not at others. The crossing itself is still
+    // decided exactly from the offset sheets ([`cell::Cell::separates`]).
+    let axes = plane.position().x_axis().cross(plane.position().y_axis());
+    if !(normal.is_parallel_to(axes, EFF_ZERO_DEG) && normal.dot(axes) > 0.0) {
         return Ok(None);
     }
     let sign = match eu::faceuse_orientation(b, fu)? {
@@ -174,6 +171,25 @@ fn straight(b: &Brep, f: FaceId) -> Result<bool> {
     Ok(true)
 }
 
+/// The offset sheet of a branch face whose source outward normal is `outward`, when its
+/// definition is a finite plane parallel to the source within the angular tolerance.
+fn offset_sheet(p: &Plane, outward: Vec3) -> Option<cell::Sheet> {
+    let scale = p.uv_scale();
+    let (origin, x, y) = p.position().canonical();
+    let finite = [scale.x, scale.y]
+        .into_iter()
+        .all(|v| v.is_finite() && v != 0.0)
+        && [origin.x, origin.y, origin.z, x.x, x.y, x.z, y.x, y.y, y.z]
+            .into_iter()
+            .all(f64::is_finite);
+    (finite && p.evaluate_normal().is_parallel_to(outward, EFF_ZERO_DEG)).then_some(cell::Sheet {
+        origin,
+        x,
+        y,
+        outward,
+    })
+}
+
 struct Extinction {
     support: FaceId,
     attachment: LoopId,
@@ -182,20 +198,22 @@ struct Extinction {
 
 impl OffsetExecutive {
     /// Consume certified empty branch cells before any neighbour offsets are mated.
-    /// The source remains intact for the shell difference and for provenance.
+    /// The source remains intact for the shell difference and for provenance. Returns
+    /// the source faces of the branches removed: their offsets hold no cavity, so walls
+    /// meeting across them are not a refusal.
     pub(super) fn remove_extinct_branches(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<FaceId>> {
         if !self.inset()
             || !self.merge_results()
             || !self.local_faces.is_empty()
             || self.operation() != OffsetOperation::SolidOffset
             || !brep_is_manifold_solid(original)?
         {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let mut events = Vec::new();
         for support in bp1::faces(original, None)? {
@@ -221,14 +239,15 @@ impl OffsetExecutive {
             }
         }
         if events.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let mut result = self
             .take_offset_brep()
             .ok_or_else(|| missing("no offset body"))?;
         let status = self.remove_branches_in(kernel, original, &mut result, &events, notifications);
         self.set_offset_brep(result);
-        status
+        status?;
+        Ok(events.into_iter().flat_map(|e| e.faces).collect())
     }
 
     fn branch_is_empty(
@@ -262,68 +281,148 @@ impl OffsetExecutive {
             };
             facets.push((l, plane));
         }
-        if !cell::convex(kernel, original, attachment, base, facets)? {
-            return Ok(false);
-        }
-        // Use the actual offset definitions, including their stored origins. For
-        // n and -n the two material halfspaces contradict iff n.(a-b) < 0.
+        let Some(cell) = cell::convex(kernel, original, attachment, base, facets)? else {
+            return self.columns_are_empty(kernel, original, attachment, base, &planes);
+        };
+        // Use the actual offset definitions: each sheet's plane through its stored
+        // origin and spanned by its stored axes, decided exactly. Source normals that
+        // are opposite only within the angular tolerance (a branch turned by a
+        // rotation, whose cosines round) still pair; the crossing is then certified
+        // on the cell itself rather than from bit-equal normals.
         let result = self
             .offset_brep()
             .ok_or_else(|| missing("no offset body"))?;
         for (i, &(a, pa)) in planes.iter().enumerate() {
             kernel.check_cancelled(OP)?;
             for &(b, pb) in planes.iter().skip(i + 1) {
-                if pa.outward != -pb.outward {
+                if pa.outward.parallel_sense(pb.outward, EFF_ZERO_DEG) != (true, Some(true)) {
                     continue;
                 }
-                let a = self.single_offset_face(original, a)?;
-                let b = self.single_offset_face(original, b)?;
-                let Some(SurfaceKind::Plane(sa)) =
-                    result.face(a)?.surface.as_ref().map(Surface::kind)
-                else {
-                    return Err(missing("planar branch lost its plane"));
+                let sheet = |f: FaceId, outward: Vec3| -> Result<Option<cell::Sheet>> {
+                    let f = self.single_offset_face(original, f)?;
+                    let Some(SurfaceKind::Plane(p)) =
+                        result.face(f)?.surface.as_ref().map(Surface::kind)
+                    else {
+                        return Err(missing("planar branch lost its plane"));
+                    };
+                    Ok(offset_sheet(p, outward))
                 };
-                let Some(SurfaceKind::Plane(sb)) =
-                    result.face(b)?.surface.as_ref().map(Surface::kind)
-                else {
-                    return Err(missing("planar branch lost its plane"));
+                let (Some(sa), Some(sb)) = (sheet(a, pa.outward)?, sheet(b, pb.outward)?) else {
+                    continue;
                 };
-                if ![sa, sb].into_iter().all(|p| {
-                    let scale = p.uv_scale();
-                    [scale.x, scale.y]
-                        .into_iter()
-                        .all(|v| v.is_finite() && v != 0.0)
-                        && (cell::normal_defines_plane(
-                            pa.outward,
-                            p.position().x_axis(),
-                            p.position().y_axis(),
-                        ) || cell::normal_defines_plane(
-                            -pa.outward,
-                            p.position().x_axis(),
-                            p.position().y_axis(),
-                        ))
-                }) {
-                    return Ok(false);
-                }
-                let origins = [sa.position().origin(), sb.position().origin()];
-                if !origins
-                    .into_iter()
-                    .flat_map(|p| [p.x, p.y, p.z])
-                    .all(f64::is_finite)
-                {
-                    return Ok(false);
-                }
-                if side(
-                    Halfspace {
-                        origin: sb.position().origin(),
-                        outward: pa.outward,
-                    },
-                    sa.position().origin(),
-                )
-                .hi < 0.0
-                {
+                if cell.separates(&sa, &sb) {
                     return Ok(true);
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (#25010): the empty-cell event for a branch that is not convex but is
+    /// made of columns along one direction `n`, standing on its support (a protrusion, not a
+    /// recess): every face of the branch, and the support,
+    /// either faces along `±n` or runs along `n` (its normal square to `n`), within the
+    /// angular tolerance. A stepped pad (two pads side by side, one taller) is one: its
+    /// tops and step run along its sides' normal. The line along `n` through any point of
+    /// the branch runs along every face it meets but those facing `±n`, so it leaves the
+    /// branch through a face facing `+n` and one facing `-n`, each at the point's distance
+    /// from that face's plane. A point of the mitred inset lies at least the wall from every
+    /// face (the mitred inset lies inside the ball erosion: at a concave edge its corner is
+    /// sharp where the erosion's is round), so it lies in both those faces' material
+    /// halfspaces. Where every pair of a face facing `+n` and one facing `-n` is separated on
+    /// the hull of the branch's vertices ([`cell::Cell::separates`]: the same Farkas
+    /// certificate as a convex cell's, decided exactly from the offset sheets), no point of
+    /// the branch with any volume around it is in the inset: the branch is empty. Every such
+    /// pair must separate (whichever two faces a column leaves by), so where the faces facing
+    /// `+n` stand on different planes the widest pair decides.
+    fn columns_are_empty(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        attachment: LoopId,
+        base: Halfspace,
+        planes: &[(FaceId, Halfspace)],
+    ) -> Result<bool> {
+        let result = self
+            .offset_brep()
+            .ok_or_else(|| missing("no offset body"))?;
+        let sheet = |f: FaceId, outward: Vec3| -> Result<Option<cell::Sheet>> {
+            let f = self.single_offset_face(original, f)?;
+            let Some(SurfaceKind::Plane(p)) = result.face(f)?.surface.as_ref().map(Surface::kind)
+            else {
+                return Err(missing("planar branch lost its plane"));
+            };
+            Ok(offset_sheet(p, outward))
+        };
+        // the branch's vertices: its faces' and its attachment's
+        let mut vertices = BTreeSet::new();
+        let loops = planes
+            .iter()
+            .map(|&(f, _)| face::loops(original, f, false, None))
+            .collect::<Result<Vec<_>>>()?;
+        for l in loops
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(attachment))
+        {
+            for v in loopuse::loop_vertices(original, l)? {
+                vertices.insert(v.ok_or_else(|| missing("branch loop without vertex"))?);
+            }
+        }
+        let points = vertices
+            .into_iter()
+            .map(|v| crate::topology::vertex::point(original, v))
+            .collect::<Result<Vec<_>>>()?;
+        // a protrusion: the branch stands on the support's outward side (every vertex on or
+        // above its plane within the body's tolerance). A recess cut into the support bounds
+        // void, not material, and its columns are the cavity's own.
+        let tolerance = original.tolerance();
+        let above = |p: &Point3| (*p - base.origin).dot(base.outward) >= -tolerance;
+        if !points.iter().all(above) {
+            return Ok(false);
+        }
+        let Some(hull) = cell::Cell::hull_of(&points) else {
+            return Ok(false);
+        };
+        for &(_, axis) in planes {
+            kernel.check_cancelled(OP)?;
+            let n = axis.outward;
+            if !base.outward.is_perpendicular_to(n, EFF_ZERO_DEG) {
+                continue;
+            }
+            let (mut plus, mut minus) = (Vec::new(), Vec::new());
+            let mut columns = true;
+            for &(f, p) in planes {
+                match p.outward.parallel_sense(n, EFF_ZERO_DEG) {
+                    (true, Some(false)) => plus.push((f, p)),
+                    (true, Some(true)) => minus.push((f, p)),
+                    _ if p.outward.is_perpendicular_to(n, EFF_ZERO_DEG) => {}
+                    _ => {
+                        columns = false;
+                        break;
+                    }
+                }
+            }
+            if !columns || plus.is_empty() || minus.is_empty() {
+                continue;
+            }
+            let mut separated = true;
+            'pairs: for &(a, pa) in &plus {
+                for &(b, pb) in &minus {
+                    kernel.check_cancelled(OP)?;
+                    let (Some(sa), Some(sb)) = (sheet(a, pa.outward)?, sheet(b, pb.outward)?)
+                    else {
+                        separated = false;
+                        break 'pairs;
+                    };
+                    if !hull.separates(&sa, &sb) {
+                        separated = false;
+                        break 'pairs;
+                    }
+                }
+            }
+            if separated {
+                return Ok(true);
             }
         }
         Ok(false)

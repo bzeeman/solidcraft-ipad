@@ -197,6 +197,20 @@ pub enum GeomFailure {
         /// The pivot or determinant that fell below the kernel's zero.
         measure: f64,
     },
+    /// A knot span the caller names, in u or in v, is not one of the net's: it must lie in
+    /// `first ..= last` (the degree to the control points less one), or the control points
+    /// it names would start before the net's first. [`ErrorKind::InvalidInput`]; status
+    /// `SM_ERR_INVALID_INPUT`.
+    SpanOutsideNet {
+        /// Whether the span is in v (else in u).
+        in_v: bool,
+        /// The span given.
+        span: usize,
+        /// The net's first span in that direction (its degree).
+        first: usize,
+        /// The net's last span in that direction (its control points less one).
+        last: usize,
+    },
     /// A span to add to a periodic extent does not lie in `[0, period]`.
     /// [`ErrorKind::InvalidInput`].
     SpanOutsidePeriod {
@@ -281,7 +295,7 @@ impl GeomFailure {
             Self::CoincidentPoints => 0,
             Self::Missing(_) | Self::EdgeWithoutCurve => SM_ERR_NULL_POINTER,
             Self::NearlySingular => SM_ERR_WARNING,
-            Self::ToleranceTooSmall { .. } => SM_ERR_INVALID_INPUT,
+            Self::ToleranceTooSmall { .. } | Self::SpanOutsideNet { .. } => SM_ERR_INVALID_INPUT,
             _ => SM_ERR,
         }
     }
@@ -305,7 +319,9 @@ impl GeomFailure {
             | Self::PairBreaksCardinality
             | Self::PairNotRelated
             | Self::PointSetFull { .. }
+            | Self::SpanOutsideNet { .. }
             | Self::SpanOutsidePeriod { .. }
+            | Self::ToleranceTooSmall { .. }
             | Self::TooFewRows { .. }
             | Self::VoxelArrayTooLarge { .. } => ErrorKind::InvalidInput,
             Self::BrentDidNotConverge { .. }
@@ -313,6 +329,13 @@ impl GeomFailure {
             | Self::JacobiDidNotConverge { .. }
             | Self::StageFailed => ErrorKind::StageFailed,
             Self::CallFailed { class } => *class,
+            Self::CoincidentPoints
+            | Self::Disjoint { .. }
+            | Self::Failed(_)
+            | Self::NearlySingular
+            | Self::NoNodeToSubdivide { .. }
+            | Self::PointOutsideExtent { .. }
+            | Self::ZeroDifferenceStep { .. } => ErrorKind::Failed,
             Self::CollinearPoints { .. }
             | Self::NoPerpendicular
             | Self::Parallel { .. }
@@ -320,9 +343,9 @@ impl GeomFailure {
             | Self::Singular { .. }
             | Self::ZeroDerivative { .. }
             | Self::ZeroDirection { .. } => ErrorKind::Degenerate,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::TooFarApart { .. } => ErrorKind::NotWithinTolerance,
             Self::UnsupportedTargetType { .. } => ErrorKind::Unsupported,
-            _ => ErrorKind::of_status(self.comparison_status()),
         }
     }
 }
@@ -422,6 +445,16 @@ impl core::fmt::Display for GeomFailure {
                 f,
                 "the system is singular (its pivot or determinant is {measure:e})"
             ),
+            Self::SpanOutsideNet {
+                in_v,
+                span,
+                first,
+                last,
+            } => write!(
+                f,
+                "a span index outside the net's spans: the span {span} in {} is not in {first} ..= {last}",
+                if *in_v { "v" } else { "u" }
+            ),
             Self::SpanOutsidePeriod { from, to, period } => write!(
                 f,
                 "the span from {from} to {to} does not lie in the period [0, {period}]"
@@ -520,6 +553,22 @@ impl crate::SolidError {
 mod tests {
     use super::*;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn geom_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (GeomFailure::CoincidentPoints, ErrorKind::Failed),
+            (GeomFailure::Failed("x"), ErrorKind::Failed),
+            (GeomFailure::Missing("x"), ErrorKind::Missing),
+            (GeomFailure::NearlySingular, ErrorKind::Failed),
+            (
+                GeomFailure::NoNodeToSubdivide { trees: 2 },
+                ErrorKind::Failed,
+            ),
+        ]);
+    }
 
     #[test]
     fn geom_failures_keep_the_status_and_kind_of_the_upstream_they_replace() {

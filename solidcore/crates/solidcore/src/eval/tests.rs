@@ -6,6 +6,7 @@
 use super::spline::orders;
 use super::vec::VecExt;
 use super::*;
+use crate::math::det;
 use crate::math::Vec3;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -83,7 +84,7 @@ fn exact(s: &Surface, p: Vec3) -> (f64, Vec3, [f64; 2]) {
             half_angle,
         } => {
             let (o, z) = ax(frame);
-            let slope = half_angle.tan();
+            let slope = det::tan(*half_angle);
             let q = p - o;
             let h = q.dot(z);
             let rad = q - z * h;
@@ -659,9 +660,9 @@ fn a_rational_quarter_circle_has_the_circles_derivatives() {
     let s = quarter_cylinder();
     for u in [0.0, 0.2, 0.5, 0.9, 1.0] {
         let d = s.partials(u, 0.4).unwrap();
-        assert!((d[0][0].x.hypot(d[0][0].y) - 2.0).abs() < 1e-12);
+        assert!((det::hypot(d[0][0].x, d[0][0].y) - 2.0).abs() < 1e-12);
         let (r1, r2) = (d[1][0], d[2][0]);
-        let k = r1.cross(r2).len() / r1.len().powi(3);
+        let k = r1.cross(r2).len() / det::powi(r1.len(), 3);
         assert!((k - 0.5).abs() < 1e-12, "{k}");
         assert!(d[0][2].len() < 1e-12 && d[1][1].z.abs() < 1e-12);
     }
@@ -762,11 +763,18 @@ fn revolved_line_is_a_cylinder() {
     for &(u, v) in &[(0.0, 0.0), (0.5, 1.0), (1.0, 4.0), (0.25, 6.0)] {
         let (p, n) = s.eval(u, v).unwrap();
         assert!(
-            close(p, Vec3::new(2.0 * v.cos(), 2.0 * v.sin(), 5.0 * u), 1e-12),
+            close(
+                p,
+                Vec3::new(2.0 * det::cos(v), 2.0 * det::sin(v), 5.0 * u),
+                1e-12
+            ),
             "{p:?}"
         );
         // S_u = +Z, S_v = tangential: the normal points inward (−radial) for this profile.
-        assert!(close(n, Vec3::new(-v.cos(), -v.sin(), 0.0), 1e-12), "{n:?}");
+        assert!(
+            close(n, Vec3::new(-det::cos(v), -det::sin(v), 0.0), 1e-12),
+            "{n:?}"
+        );
     }
 }
 
@@ -1108,7 +1116,7 @@ fn curve_jets_are_exact_on_every_kind() {
     };
     let leader = Curve::Polyline {
         points: (0..=12)
-            .map(|k| (k as f64 * TAU / 12.0).sin_cos())
+            .map(|k| det::sin_cos(k as f64 * TAU / 12.0))
             .map(|(s, c)| [4.1 * c, 4.1 * s, 3.2])
             .collect(),
     };
@@ -1305,7 +1313,7 @@ fn a_form_on_arcs_of_its_own_is_the_surface_and_does_not_close_around_an_open_fa
                 v0 + (v1 - v0) * j as f64 / 12.,
             ];
             let p = own_at.point(uv).unwrap() - Vec3::new(1., 2., 3.);
-            let off = ((p.x.hypot(p.y) - 5.).powi(2) + p.z.powi(2)).sqrt() - 1.5;
+            let off = (det::powi(det::hypot(p.x, p.y) - 5., 2) + det::powi(p.z, 2)).sqrt() - 1.5;
             assert!(off.abs() < 1e-12, "{uv:?}: {off}");
         }
     }
@@ -1346,12 +1354,12 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
         radius: r,
     };
     let s = -10f64.to_radians();
-    let at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
+    let at = |a: f64, z: f64| [r * det::cos(a), r * det::sin(a), z];
     let ring = |z: f64| Curve::Circle {
         frame: Frame {
             origin: [0., 0., z],
-            x_axis: [s.cos(), s.sin(), 0.],
-            y_axis: [-s.sin(), s.cos(), 0.],
+            x_axis: [det::cos(s), det::sin(s), 0.],
+            y_axis: [-det::sin(s), det::cos(s), 0.],
         },
         radius: r,
     };
@@ -1392,6 +1400,106 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
         "the hole in the turn: {u:?}"
     );
     assert!(v[0].abs() < 1e-9 && (v[1] - h).abs() < 1e-9, "{v:?}");
+}
+
+/// A band once round a cylinder of radius 2 whose seam is the ruling at angle 0, one of its rims
+/// starting a hair round from the seam (a rim's vertex a file writes 2e-9 mm from the other
+/// rim's, with a tolerance of 1e-5 mm): the face's box is the turn from its seam, whichever side
+/// of the seam the rim starts on, so the form over it (four quarters from where the box starts)
+/// has its seam on the seam edge. A rim that starts 1e-9 rad before the seam put the box's start
+/// on its own start: the face's frame was turned there, the seam edge lay 2e-9 mm beside the
+/// form's seam, and the body's check failed the face on a near miss of its seam. A rim that
+/// starts as far past the seam had that end cut off the box, which stayed on the seam.
+///
+/// The same for a strip one turn long between two rulings at one angle (a thread's flank as
+/// some writers cut it, turn by turn) whose other edges end a hair off the rulings: its box is
+/// the turn between the two.
+#[test]
+fn a_whole_turns_box_is_the_turn_from_its_seam_whichever_side_its_edges_end() {
+    let (r, tol) = (2.0f64, 1e-5);
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    let ring = |z: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0., 0., z],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    // A ruling at angle 0, where every seam here is.
+    let ruling = |z0: f64, z1: f64| Curve::Line {
+        start: [r, 0., z0],
+        end: [r, 0., z1],
+    };
+    // The box is one turn from angle 0, a whole number of turns round: the seam's own angle,
+    // to the rounding of a sum of turns and far inside the 1e-9 rad an edge's end is off it.
+    let on_the_seam = |[u, v]: [[f64; 2]; 2], what: &str| {
+        let turns = u[0] / TAU;
+        assert!(
+            (turns - turns.round()).abs() * TAU < 1e-13,
+            "{what}: from the seam, {u:?}"
+        );
+        assert!((u[1] - u[0] - TAU).abs() < 1e-13, "{what}: one turn, {u:?}");
+        assert_eq!(
+            form::turn_quarters(&cylinder, [u, v], tol),
+            Some(4),
+            "{what}: {u:?}"
+        );
+    };
+    let (h, seam) = (1.5, ruling(0., 1.5));
+    let (bottom, top) = (ring(0.), ring(h));
+    for off in [1e-9, -1e-9, 6e-7, -6e-7, 4e-6, -4e-6] {
+        for (lower, upper) in [(off, 0.0), (0.0, off)] {
+            let band = vec![
+                (&bottom, [lower, lower + TAU], true),
+                (&seam, [0., 1.], true),
+                (&top, [upper, upper + TAU], false),
+                (&seam, [0., 1.], false),
+            ];
+            let [u, v] = form::extent(&cylinder, &[band], tol)
+                .unwrap()
+                .expect("an extent");
+            on_the_seam([u, v], &format!("rims from {lower} and {upper}"));
+            assert!(v[0].abs() < 1e-12 && (v[1] - h).abs() < 1e-12, "{v:?}");
+        }
+    }
+    // A strip that rises 1.2 a turn, 0.2 high, from the ruling over z in [0, 0.2] round to the
+    // ruling over [1.2, 1.4]: its two helices (polylines through five points a quarter turn
+    // apart) end `off` rad round from the rulings.
+    let helix = |z0: f64, off: f64| Curve::Spline {
+        knots: vec![0., 0., 1., 2., 3., 4., 4.],
+        points: (0..5)
+            .map(|k| {
+                let a = f64::from(k) * FRAC_PI_2 + if k == 0 || k == 4 { off } else { 0.0 };
+                [r * det::cos(a), r * det::sin(a), z0 + 0.3 * f64::from(k)]
+            })
+            .collect(),
+    };
+    let (first, last) = (ruling(0.2, 0.), ruling(1.2, 1.4));
+    for off in [1e-9, -1e-9, 4e-6, -4e-6] {
+        let (lower, upper) = (helix(0., off), helix(0.2, off));
+        let strip = vec![
+            (&lower, [0., 4.], true),
+            (&last, [0., 1.], true),
+            (&upper, [0., 4.], false),
+            (&first, [0., 1.], true),
+        ];
+        let [u, v] = form::extent(&cylinder, &[strip], tol)
+            .unwrap()
+            .expect("an extent");
+        on_the_seam(
+            [u, v],
+            &format!("a strip whose helices end {off} off its rulings"),
+        );
+        assert!(v[0].abs() < 1e-12 && (v[1] - 1.4).abs() < 1e-12, "{v:?}");
+    }
 }
 
 /// A hemisphere bounded by its rim and its seam: through the pole the loop goes on a turn away.
@@ -1461,7 +1569,7 @@ fn sphere_seam_and_cut(a: f64, d: f64) -> (Surface, Curve, Curve) {
         },
         radius: r,
     };
-    let (s, c) = a.sin_cos();
+    let (s, c) = det::sin_cos(a);
     let cut = Curve::Circle {
         frame: Frame {
             origin: [d * c, d * s, 0.],
@@ -1516,8 +1624,8 @@ fn a_sphere_less_a_hole_beside_its_seam_spans_the_whole_turn() {
 #[test]
 fn a_loop_over_both_poles_turns_the_way_its_face_lies() {
     let (sphere, seam, bore) = sphere_seam_and_cut(0.0, 4.0);
-    let below = [-FRAC_PI_2, -(0.6f64.asin())];
-    let above = [0.6f64.asin(), FRAC_PI_2];
+    let below = [-FRAC_PI_2, -(det::asin(0.6f64))];
+    let above = [det::asin(0.6f64), FRAC_PI_2];
     let outer = [
         (&seam, below, true),
         (&bore, [std::f64::consts::PI, TAU], true),
@@ -1661,8 +1769,8 @@ fn a_loop_that_goes_round_once_and_backs_up_a_little_does_not_wind() {
     let ruling = |turns: f64| {
         let a = turns * TAU;
         Curve::Line {
-            start: [r * a.cos(), r * a.sin(), 0.],
-            end: [r * a.cos(), r * a.sin(), h],
+            start: [r * det::cos(a), r * det::sin(a), 0.],
+            end: [r * det::cos(a), r * det::sin(a), h],
         }
     };
     let (bottom, top) = (ring(0.), ring(h));
@@ -1835,7 +1943,7 @@ fn analytic_apexes_and_rings_of_radius_zero_are_poles() {
         half_angle: -0.4,
     })
     .unwrap();
-    let apex = 2.0 / 0.4f64.tan();
+    let apex = 2.0 / det::tan(0.4f64);
     assert_eq!(cone.collapse([0.7, apex], 0.0).unwrap(), Collapse::U);
     assert_eq!(
         cone.collapse([0.7, 0.5 * apex], 1e-6).unwrap(),
@@ -1994,7 +2102,7 @@ fn a_lune_between_two_poles_keeps_its_width_round_the_axis() {
     let meridian = |a: f64| Curve::Circle {
         frame: Frame {
             origin: [0.; 3],
-            x_axis: [a.cos(), a.sin(), 0.],
+            x_axis: [det::cos(a), det::sin(a), 0.],
             y_axis: [0., 0., 1.],
         },
         radius: r,
@@ -2108,14 +2216,14 @@ fn plane_measurements_and_circle_operands_have_closed_form_values() {
         z: Dual::var(3.0, 0),
     };
     let (angle, length) = k::plane_angle(V::of([0.0; 3]), end, normal);
-    assert!((angle.v - 3.0_f64.atan2(4.0)).abs() < 1e-12);
+    assert!((angle.v - det::atan2(3.0_f64, 4.0)).abs() < 1e-12);
     assert!((angle.d[0] - 4.0 / 25.0).abs() < 1e-12);
     assert_eq!(length.v, 5.0);
     let frame = a_frame();
     assert_eq!(k::plane_point(&frame, [2.0, 4.0]), [3.0, 6.0, 3.0]);
     assert_eq!(k::plane_normal(&frame), [0.0, 0.0, 1.0]);
     for [x, y, z] in k::arc_circle_points([0.0, 0.0], [5.0, 0.0], &frame) {
-        assert!(((x - 1.0).powi(2) + (y - 2.0).powi(2) - 25.0).abs() < 1e-12);
+        assert!((det::powi(x - 1.0, 2) + det::powi(y - 2.0, 2) - 25.0).abs() < 1e-12);
         assert_eq!(z, 3.0);
     }
     let mut other = frame.clone();
@@ -2124,6 +2232,74 @@ fn plane_measurements_and_circle_operands_have_closed_form_values() {
     assert!(k::same_plane(&frame, &other));
     other.origin[2] = 4.0;
     assert!(!k::same_plane(&frame, &other));
+}
+
+/// A corner is rounded by the arc tangent to both segments: a square corner by a quarter circle,
+/// a skew one in the plane of its segments, with the closed-form setback r / tan(θ/2).
+#[test]
+fn a_corner_round_is_tangent_to_both_segments_and_refuses_what_has_no_corner() {
+    use super::constraint::{self as k, NoCorner, V};
+    let p = |x: f64, y: f64, z: f64| V::<f64>::of([x, y, z]);
+    let ([on_a, middle, on_b], setback) = k::corner_round(
+        p(100.0, 0.0, 0.0),
+        p(0.0, 0.0, 0.0),
+        p(100.0, 0.0, 80.0),
+        20.0,
+    )
+    .unwrap();
+    assert!((setback - 20.0).abs() < 1e-12);
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+    assert!(near(on_a, [80.0, 0.0, 0.0]) && near(on_b, [100.0, 0.0, 20.0]));
+    // The centre is (80, 0, 20); the middle is 20 from it towards the corner.
+    let h = 20.0 * det::cos(std::f64::consts::FRAC_PI_4);
+    assert!(near(middle, [80.0 + h, 0.0, 20.0 - h]), "{middle:?}");
+
+    // A skew corner: cos θ = -30 / √3400 between (-1, 0, 0) and (30, 40, 30) / √3400.
+    let (corner, far_a, far_b, r) = (
+        p(60.0, 0.0, 0.0),
+        p(0.0, 0.0, 0.0),
+        p(90.0, 40.0, 30.0),
+        10.0,
+    );
+    let ([on_a, middle, on_b], setback) = k::corner_round(corner, far_a, far_b, r).unwrap();
+    let theta = det::acos(-30.0 / 3400.0_f64.sqrt());
+    assert!((setback - r / det::tan(0.5 * theta)).abs() < 1e-12);
+    let centre = k::circumcenter(V::of(on_a), V::of(middle), V::of(on_b));
+    assert!((k::circumradius(V::<f64>::of(on_a), V::of(middle), V::of(on_b)) - r).abs() < 1e-9);
+    assert!(((centre - corner).len() - r / det::sin(0.5 * theta)).abs() < 1e-9);
+    // Tangent: each radius to an end is square to its segment, and all lies in their plane.
+    let normal = (far_a - corner).cross(far_b - corner);
+    for (end, far) in [(on_a, far_a), (on_b, far_b)] {
+        assert!((V::of(end) - centre).dot(far - corner).abs() < 1e-9);
+        assert!(((V::of(end) - corner).len() - setback).abs() < 1e-12);
+    }
+    for point in [V::of(on_a), V::of(middle), V::of(on_b), centre] {
+        assert!((point - corner).dot(normal).abs() < 1e-9);
+    }
+
+    let no = |far_a, far_b, r| k::corner_round(p(10.0, 0.0, 5.0), far_a, far_b, r).unwrap_err();
+    assert_eq!(
+        no(p(0.0, 0.0, 0.0), p(20.0, 0.0, 10.0), 2.0),
+        NoCorner::Straight
+    );
+    assert_eq!(
+        no(p(0.0, 0.0, 0.0), p(4.0, 0.0, 2.0), 2.0),
+        NoCorner::Overlapping
+    );
+    assert_eq!(
+        no(p(10.0, 0.0, 5.0), p(4.0, 0.0, 2.0), 2.0),
+        NoCorner::NoLength
+    );
+    for r in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            no(p(0.0, 0.0, 5.0), p(10.0, 9.0, 5.0), r),
+            NoCorner::OutOfRange
+        );
+    }
+    // A turn of a hundred-millionth of a radian is one straight line.
+    let turn = 1e-8_f64;
+    let barely = p(10.0 + 100.0 * det::cos(turn), 100.0 * det::sin(turn), 5.0);
+    assert_eq!(no(p(-90.0, 0.0, 5.0), barely, 2.0), NoCorner::Straight);
 }
 
 /// A lune half a turn wide (a half sphere whose rim is a meridian circle) is as wide as the
@@ -2144,7 +2320,7 @@ fn a_half_sphere_lune_is_the_half_on_its_loops_left() {
     let meridian = |a: f64| Curve::Circle {
         frame: Frame {
             origin: [0.; 3],
-            x_axis: [a.cos(), a.sin(), 0.],
+            x_axis: [det::cos(a), det::sin(a), 0.],
             y_axis: [0., 0., 1.],
         },
         radius: r,
