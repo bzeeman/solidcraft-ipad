@@ -10,8 +10,8 @@
 //! 3D sketches: their curves (`sketch.line3d`…) take no constraints yet. Once they do, a 3D
 //! creator joins [`dimension_roles`] with its roles and entities, and `locate` gets a frame with a
 //! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::{Kind, definition};
 
 use crate::{
@@ -31,7 +31,7 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
         }
         // A circle is dimensioned by its diameter unless a radius is given.
         "sketch.circle.center" | "sketch.circle.two_point" | "sketch.circle.three_point" => &["diameter", "radius"],
-        "sketch.arc.center_point" => &["radius", "sweep"],
+        "sketch.arc.center_point" => &["radius", "diameter", "sweep"],
         "sketch.ellipse" => &["major_radius", "minor_radius"],
         "sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point" => &["length", "width"],
         // The first edge's whole length, and the width across from it (#4798).
@@ -43,6 +43,12 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
         "sketch.polygon.edge" => &["radius", "length"],
         _ => return None,
     })
+}
+
+/// The sizes of a creator that takes typed values only: never placed as drawn or located, so a
+/// plain click draws what it did before. The 3-Point Arc's Radius and Sweep boxes (#20719).
+fn typed_roles(creator: &str) -> Option<&'static [&'static str]> {
+    (creator == "sketch.arc.three_point").then_some(&["radius", "diameter", "sweep"][..])
 }
 
 /// Roles that measure the same size two ways: a shape takes one of each pair. Only the edge
@@ -69,16 +75,20 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.draw.dimensioned";
     let on_sheet = s.sheet_sketching();
     let create = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name a supported sketch creator"))?;
-    let roles = dimension_roles(create).ok_or_else(|| bad(cmd, "unsupported sketch creator"))?;
-    let as_drawn = bool_(p, "as_drawn").unwrap_or(false);
-    let locate = bool_(p, "locate").unwrap_or(false);
+    let roles = dimension_roles(create).or_else(|| typed_roles(create)).ok_or_else(|| bad(cmd, "unsupported sketch creator"))?;
+    // A typed-only creator ignores both: it has no sizes as drawn to place.
+    let placeable = dimension_roles(create).is_some();
+    let asked_as_drawn = bool_(p, "as_drawn").unwrap_or(false);
+    let asked_locate = bool_(p, "locate").unwrap_or(false);
+    let as_drawn = placeable && asked_as_drawn;
+    let locate = placeable && asked_locate;
     if on_sheet && (as_drawn || locate) {
         return Err(bad(cmd, "not supported yet: automatic dimensions and origin location in a sheet sketch; provide explicit dimensions"));
     }
     let mut params = p.get("params").filter(|v| v.is_object()).cloned().ok_or_else(|| bad(cmd, "`params` must be an object"))?;
     let none = Map::new();
     let dimensions = match p.get("dimensions") {
-        None if as_drawn || locate => &none,
+        None if asked_as_drawn || asked_locate => &none,
         given => given.and_then(Value::as_object).ok_or_else(|| bad(cmd, "`dimensions` must be an object"))?,
     };
     if on_sheet {
@@ -123,7 +133,11 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         if role == "sweep" && create == "sketch.slot.arc_center" && evaluated <= 0.0 {
             return Err(bad(cmd, "arc slot sweep must be greater than zero and less than a full turn"));
         }
-        if role == "sweep" {
+        if role == "sweep" && create == "sketch.arc.three_point" && evaluated <= 0.0 {
+            return Err(bad(cmd, "arc sweep must be greater than zero and less than a full turn"));
+        }
+        // A 3-Point Arc keeps its three points: the sweep is a dimension on the drawn arc.
+        if role == "sweep" && create != "sketch.arc.three_point" {
             params["sweep"] = json!(evaluated.to_degrees());
             if let Some(o) = params.as_object_mut() {
                 o.remove("end");
@@ -171,7 +185,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             ("sketch.rectangle.edge_center", "width") => (vec![curve(1)?], "length"),
             (c, "width" | "height") if c.starts_with("sketch.rectangle.") => (vec![curve(usize::from(role == "height"))?], "length"),
             (c, "radius" | "diameter") if c.starts_with("sketch.circle.") => (vec![curve(0)?], role),
-            ("sketch.arc.center_point", "radius" | "sweep") => (vec![curve(0)?], role),
+            ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "diameter" | "sweep") => (vec![curve(0)?], role),
             // `sketch.dimension` gives an ellipse its major radius as `major`, else its minor one.
             ("sketch.ellipse", "major_radius") => (vec![curve(0)?], "major"),
             ("sketch.ellipse", "minor_radius") => (vec![curve(0)?], "radius"),
@@ -222,8 +236,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let located = if locate {
         // The freedom left once the shape and its sizes are in, read from the sketch itself: `added`
-        // is keyed by role, so its last entry is not the last dimension placed.
-        let dof = solve_now(&scratch, &params).map(|solve| solve.dof as u64);
+        // is keyed by role, so its last entry is not the last dimension placed. Counted as
+        // [`dof_of`] reads each placement's reply (the planar sketch's, an infinite line's
+        // sliding points included, #28843), so a dimension that locates something lowers it.
+        let dof = solve_now(&scratch, &params).map(|solve| solve.planar_dof.unwrap_or(solve.dof) as u64);
         place_from_origin(&mut scratch, &out, &params, dof)
     } else {
         Vec::new()
