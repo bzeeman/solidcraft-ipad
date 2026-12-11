@@ -173,6 +173,14 @@ pub(crate) fn note_framed(app: &mut SolveApp) {
     }
 }
 
+/// The camera was set for the design being meshed (its remembered view): the open no longer
+/// frames the meshes when they are ready.
+pub(crate) fn keep_camera(app: &mut SolveApp) {
+    if let Some(m) = app.open_meshing.as_mut() {
+        m.framed = None;
+    }
+}
+
 /// How far the meshing is: bodies done, and of how many.
 pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
     app.open_meshing.as_ref().filter(|m| !m.complete).map(|m| (m.done.load(Ordering::Acquire).min(m.world.bodies.len()), m.world.bodies.len()))
@@ -300,6 +308,9 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     if let Some(w) = crate::viewport::joint_motions::world(app) {
         return w;
     }
+    if let Some(w) = crate::dialogs_motion::preview_world(app) {
+        return w;
+    }
     let world = session_world(&app.session);
     let Some(m) = app.open_meshing.as_ref() else { return world };
     if !Arc::ptr_eq(&world, &m.world) {
@@ -372,6 +383,10 @@ pub(crate) fn warm(
     q: solidcraft_engine::doc::display_quality::DisplayQuality,
 ) {
     use solidcraft_engine::doc::display_quality::DisplayQuality;
+    // The plan before the mesh: at Normal quality the mesh takes it, and the body is planned once.
+    if plans || q != DisplayQuality::Normal {
+        b.warm_plan_in_place(q);
+    }
     let (mesh, _) = b.mesh_in_place();
     // A part placed more than once has its shared vertices made with its part ([`warm_part`]).
     if shared && b.placed_definition().is_none_or(|id| !repeated.contains(&id)) {
