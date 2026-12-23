@@ -36,7 +36,7 @@ use objc2_foundation::{NSArray, NSData, NSString, NSURL, NSURLBookmarkCreationOp
 use objc2_ui_kit::{UIApplication, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIModalPresentationStyle, UIViewController};
 use objc2_uniform_type_identifiers::UTType;
 use solidcraft_engine::io;
-use solidcraft_ui_egui::{FilePickerFuture, Services};
+use solidcraft_ui_egui::{FilePickerFuture, OpenFilter, Services};
 
 use crate::bookmarks::Store;
 
@@ -57,7 +57,7 @@ thread_local! {
 pub fn install(services: &mut Services, ctx: &egui::Context) {
     // Set once; a second call would hand over the same context.
     let _ = UI.set(ctx.clone());
-    services.pick_open = Some(Box::new(|first: &[&str]| pick(Ask::Open(open_extensions(first)))));
+    services.pick_open = Some(Box::new(|filters: &[OpenFilter]| pick(Ask::Open(open_extensions(&OpenFilter::every(filters))))));
     services.pick_file = Some(Box::new(|_label: &str, exts: &[&str]| pick(Ask::Open(exts.iter().map(|e| e.to_string()).collect()))));
     services.pick_save = Some(Box::new(|name: &str, _exts: &[&str]| pick(Ask::Save(name.to_string()))));
     services.can_restore = Some(Box::new(|path: &str| with_bookmarks(|b| b.contains(path))));
@@ -93,8 +93,8 @@ enum Ask {
 
 /// The open picker's types: the kind the command reads first, then everything the app opens (as
 /// the desktop's dialog offers, from the format registry).
-fn open_extensions(first: &[&str]) -> Vec<String> {
-    let mut all: Vec<String> = first.iter().map(|e| e.to_string()).collect();
+fn open_extensions(first: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = first.to_vec();
     if first.is_empty() {
         let mut everything = io::formats::open_extensions(true);
         everything.extend(["dxf", "svg"]);
@@ -384,6 +384,7 @@ mod tests {
         assert!(all.iter().any(|e| e == io::DESIGN_EXT));
         assert!(all.iter().any(|e| e.eq_ignore_ascii_case("step")));
         assert!(all.iter().any(|e| e == "dxf") && all.iter().any(|e| e == "svg"));
-        assert_eq!(open_extensions(&["png", "jpg"]), vec!["png".to_string(), "jpg".to_string()]);
+        let first = vec!["png".to_string(), "jpg".to_string()];
+        assert_eq!(open_extensions(&first), first);
     }
 }
