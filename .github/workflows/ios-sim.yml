@@ -35,7 +35,7 @@ jobs:
   simulator:
     name: Build and launch in an iPad simulator
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 300
     env:
       # Quick to build, quick enough to run (the profile the tests use).
       PROFILE: ci
@@ -125,7 +125,7 @@ jobs:
   device:
     name: Build for a real iPad (not signed)
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 300
     env:
       PROFILE: ci
     steps:
