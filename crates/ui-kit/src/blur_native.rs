@@ -1,6 +1,7 @@
 use super::*;
 use crate::blur_plan::{self, PxRect, Run};
-use egui_wgpu::{CallbackResources, CallbackTrait, FrameCompositor, ScreenDescriptor, wgpu};
+use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use solidcraft_window_gpu::FrameCompositor;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,7 @@ struct Host {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::sync::Weak<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
-    lost: egui_wgpu::DeviceLost,
+    lost: solidcraft_viewport_gpu::DeviceLost,
     format: wgpu::TextureFormat,
     capability: std::sync::OnceLock<Capability>,
     split: bool,
@@ -108,17 +109,18 @@ impl State {
         self.retire();
         self.failure = None;
         self.hook = None;
+        let window = solidcraft_viewport_egui::window_device(rs);
         self.host = Some(Host {
             adapter: rs.adapter.clone(),
             device_type: rs.adapter.get_info().device_type,
             device: rs.device.clone(),
             queue: rs.queue.clone(),
             renderer: Arc::downgrade(&rs.renderer),
-            lost: rs.device_lost.clone(),
+            lost: window.lost,
             format: rs.target_format,
             capability: std::sync::OnceLock::new(),
             split,
-            msaa: rs.msaa_samples,
+            msaa: window.msaa_samples,
         });
     }
 
@@ -133,7 +135,8 @@ impl State {
                 windows.map.clear();
             }
             if let Some(renderer) = self.host.as_ref().and_then(|h| h.renderer.upgrade()) {
-                renderer.write().frame_compositor = None;
+                let mut renderer = renderer.write();
+                renderer.callback_resources.remove::<solidcraft_window_gpu::Compositor>();
             }
         }
     }
@@ -290,7 +293,9 @@ impl State {
             inner.drawn_before = inner.counts.markers_drawn;
         }
         if let Some(renderer) = host.renderer.upgrade() {
-            renderer.write().frame_compositor = Some(shared.clone());
+            let mut renderer = renderer.write();
+            // The window runner's painter hands whole frames to it.
+            renderer.callback_resources.insert(solidcraft_window_gpu::Compositor(shared.clone()));
         }
         CURRENT.with(|c| *c.borrow_mut() = Some(Current { shared: shared.clone(), window: id }));
         scope
@@ -312,7 +317,7 @@ impl State {
         if validate_radius(hook.blur)? == 0.0 {
             return Err("a panel hook needs a blur radius above 0".into());
         }
-        let (built, error) = egui_wgpu::capture_errors(&host.device, || HookPipeline::new(host, &hook));
+        let (built, error) = solidcraft_viewport_gpu::capture_errors(&host.device, || HookPipeline::new(host, &hook));
         if let Some(error) = error {
             return Err(error.to_string());
         }
@@ -540,7 +545,7 @@ pub fn fixture_state(
             device: device.clone(),
             queue: queue.clone(),
             renderer: Arc::downgrade(renderer),
-            lost: egui_wgpu::DeviceLost::watch(device),
+            lost: solidcraft_viewport_gpu::DeviceLost::watch(device),
             format,
             capability: match policy {
                 FixturePolicy::Production => std::sync::OnceLock::new(),
@@ -725,13 +730,26 @@ pub(super) fn mark(painter: &Painter, rect: Rect, corners: egui::CornerRadius) -
     })
 }
 
+/// A widget's rect this pass, or last pass while its `Ui` has not registered a final rect yet.
+fn widget_rect(ctx: &egui::Context, id: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|vp| {
+        let rect = vp.this_pass.widgets.get(id).or_else(|| vp.prev_pass.widgets.get(id)).copied()?;
+        if rect.rect.is_positive() && rect.rect.is_finite() {
+            return Some(rect);
+        }
+        Some(vp.prev_pass.widgets.get(id).copied().unwrap_or(rect))
+    })
+}
+
 /// Hovered (the pointer is over it, on its layer), focused (the keyboard focus is in it) and
 /// floating (a window or dialog, not a docked panel or bar).
-fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
+pub(crate) fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer));
-    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
+    // Read the focused widget's rect from the pass state, never through `read_response`:
+    // that replays click-away focus handling and drops focus a viewport click just requested.
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| widget_rect(ctx, id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
     let floating = !matches!(layer.order, egui::Order::Background | egui::Order::Middle);
     [hovered, focused, floating].map(|on| if on { 1.0 } else { 0.0 })
 }
@@ -878,8 +896,9 @@ impl Shared {
         if !current {
             inner.gpu = None;
             inner.counts.clear_live();
-            let (gpu, failure) =
-                egui_wgpu::capture_errors(device, || Gpu::new(device, self.host.format, size, steps, offset, self.hook.is_some(), &mut inner.counts));
+            let (gpu, failure) = solidcraft_viewport_gpu::capture_errors(device, || {
+                Gpu::new(device, self.host.format, size, steps, offset, self.hook.is_some(), &mut inner.counts)
+            });
             if let Some(error) = failure {
                 log::warn!("blur resources refused: {error}");
                 return fail(windows, "GPU refused blur resources");
@@ -892,7 +911,7 @@ impl Shared {
         let Inner { gpu, counts, .. } = &mut *inner;
         let Some(gpu) = gpu else { return false };
         gpu.ready_serial = serial;
-        let (_, failed) = egui_wgpu::capture_errors(device, || {
+        let (_, failed) = solidcraft_viewport_gpu::capture_errors(device, || {
             gpu.grow_markers(device, bindings, counts);
             if let Some(hook) = &self.hook {
                 gpu.grow_hook_markers(device, hook, bindings);
@@ -992,7 +1011,7 @@ impl FrameCompositor for Shared {
             }
             if start < end {
                 let mut ui = load_pass(encoder, "blur_ui_segment", &composition);
-                renderer.render_with_mesh_offset(&mut ui, &jobs[start..end], screen, mesh_offset);
+                solidcraft_window_gpu::render_run(renderer, &mut ui, &jobs[start..end], screen, mesh_offset);
                 mesh_offset += jobs[start..end].iter().filter(|job| matches!(&job.primitive, egui::epaint::Primitive::Mesh(_))).count();
                 segment_passes += 1;
             }
@@ -1078,6 +1097,7 @@ fn job_extent(job: &egui::ClippedPrimitive, scale: f32, size: [u32; 2]) -> Optio
             mesh.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| bounds.union(Rect::from_min_max(vertex.pos, vertex.pos)))
         }
         egui::epaint::Primitive::Callback(callback) => callback.rect,
+        egui::epaint::Primitive::Clear(rect) => *rect,
     };
     blur_plan::px_extent(bounds, job.clip_rect, scale, size)
 }

@@ -28,6 +28,7 @@ use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::sweep::api_brep::{
     create_taper_extrude, create_taper_extrude_with_corner, OffsetCornerType, TaperCornerRefusal,
     TaperExtrude,
@@ -119,7 +120,7 @@ fn assert_rel(a: f64, b: f64, rel: f64) {
 /// h (ab + s o (a + b) + 4 o^2 / 3), s = +1 outward, -1 inward.
 fn drafted_rectangle_volume(outward: bool) -> f64 {
     let (a, b, h) = (20.0_f64, 10.0_f64, 10.0_f64);
-    let o = h * 10.0_f64.to_radians().tan();
+    let o = h * det::tan(10.0_f64.to_radians());
     let s = if outward { 1.0 } else { -1.0 };
     h * (a * b + s * o * (a + b) + 4.0 * o * o / 3.0)
 }
@@ -129,7 +130,7 @@ fn drafted_rectangle_volume(outward: bool) -> f64 {
 /// V = integral (a - 2 t z)(b - 2 t z) dz = b^2 (3 a - b) / (12 t).
 fn strip_volume() -> f64 {
     let (a, b) = (20.0_f64, 2.0_f64);
-    let t = 10.0_f64.to_radians().tan();
+    let t = det::tan(10.0_f64.to_radians());
     b * b * (3.0 * a - b) / (12.0 * t)
 }
 
@@ -161,33 +162,109 @@ fn curve_extension_closes_the_strip_into_its_ridge() {
     assert_rel(v, strip_volume(), 1e-9);
 }
 
-/// The strip drafted so that its long walls meet just at the far end: the far end would
-/// pinch to the ridge, so it is still refused where the short wall closes.
+/// The strip drafted so that its long walls meet just at the far end (10 tan(angle) = 1,
+/// the half-width) closes there into its ridge, with no far cap: the 5 faces of the strip's
+/// closed solid, the hip roof's volume at t = 0.1,
+/// b^2 (3 a - b) / (12 t) = 4 * 58 / 1.2 = 580 / 3. It was refused where the short wall
+/// closes.
 #[test]
-fn a_ridge_on_the_far_end_is_still_refused() {
+fn a_ridge_on_the_far_end_closes_there() {
     let mut k = kernel();
-    let curves = strip();
+    let angle = det::atan(0.1_f64).to_degrees();
+    let (faces, v) = built(&mut k, &strip(), angle, OffsetCornerType::LinearExtension);
+    assert_eq!(faces, 5);
+    assert_rel(v, 580.0 / 3.0, 1e-9);
+}
+
+/// The taper of a rectangle `a` x `b` with linear corners to `height` at `slope` (the
+/// walls' lean in per unit of height), capped at both ends.
+fn rectangle_taper(k: &mut Kernel, a: f64, b: f64, height: f64, slope: f64) -> TaperExtrude {
+    let curves = polygon(&[p(0.0, 0.0), p(a, 0.0), p(a, b), p(0.0, b)]);
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    // 10 tan(angle) = 1, the half-width
-    let angle = 0.1_f64.atan().to_degrees();
-    let TaperExtrude::Refused(refusal) = create_taper_extrude_with_corner(
-        &mut k,
+    let angle = det::atan(slope).to_degrees();
+    create_taper_extrude_with_corner(
+        k,
         &refs,
-        10.0,
+        height,
         angle,
         3,
         OffsetCornerType::LinearExtension,
     )
-    .unwrap() else {
-        panic!("built");
+    .unwrap()
+}
+
+/// #29957: a rectangle drafted in so that its walls close exactly at the far end (slope
+/// times height half the narrower side) closes there, with no far cap: 30 x 30 at slope 1
+/// over 15 into the pyramid 30^2 * 15 / 3 = 4500, its apex (15, 15, 15); 30 x 50 at 0.75
+/// over 20 into the hip roof with a ridge 50 - 30 = 20 long at the top,
+/// h b (2 a + ridge) / 6 = 20 * 30 * (100 + 20) / 6 = 12000; and that at a hundredth, 0.3 x
+/// 0.5 at 0.75 over 0.2, 0.2 * 0.3 * (1 + 0.2) / 6 = 0.012. Each was refused, at the
+/// profile's first corner. The square's neighbouring slopes build as before: 0.999 the
+/// frustum to a top 30 - 2 * 15 * 0.999 = 0.03 across, 15 (900 + 0.0009 + 0.9) / 3 =
+/// 4504.5045, 6 faces; 1.001 the pyramid closing at 15 / 1.001, 900 (15 / 1.001) / 3.
+#[test]
+fn walls_closing_exactly_at_the_far_end_close_there() {
+    // a, b, height, slope, volume, faces, the highest vertex's height
+    let cases = [
+        (30.0, 30.0, 15.0, 1.0, 4500.0, 5, 15.0),
+        (30.0, 50.0, 20.0, 0.75, 12_000.0, 5, 20.0),
+        (0.3, 0.5, 0.2, 0.75, 0.012, 5, 0.2),
+        (30.0, 30.0, 15.0, 0.999, 4504.5045, 6, 15.0),
+        (30.0, 30.0, 15.0, 1.001, 4500.0 / 1.001, 5, 15.0 / 1.001),
+    ];
+    for (a, b, height, slope, want, faces, top) in cases {
+        let mut k = kernel();
+        let result = rectangle_taper(&mut k, a, b, height, slope);
+        let TaperExtrude::Solid(mut body) = result else {
+            panic!("{a} x {b} over {height} at {slope}: {result:?}");
+        };
+        assert!(is_manifold_solid(&body).unwrap(), "{a} x {b} at {slope}");
+        assert_eq!(body.face_list().len(), faces, "{a} x {b} at {slope}");
+        let highest = body
+            .vertex_list()
+            .iter()
+            .map(|&v| body.vertex(v).unwrap().point.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (highest - top).abs() <= 1e-9 * top,
+            "{a} x {b} at {slope}: {highest}"
+        );
+        assert_rel(volume(&k, &mut body), want, 1e-9);
+    }
+}
+
+/// A 30 x 30 square with its corner (30, 30) cut back 1 along both sides, drafted at
+/// slope 1: the bevel's wall closes where the inset sides x = y = 30 - d meet on its inset
+/// x + y = 59 - d sqrt 2, at d = 1 / (2 - sqrt 2) = 1 + sqrt 2 / 2, while the square is
+/// still 2 (15 - d) across. Tapered to exactly that height the far cap would pinch at
+/// (30 - d, 30 - d): refused there, at the far end (#29957).
+#[test]
+fn a_wall_closing_on_the_far_end_with_the_section_open_is_refused_there() {
+    let mut k = kernel();
+    let d = 1.0 + 0.5 * std::f64::consts::SQRT_2;
+    let curves = polygon(&[
+        p(0.0, 0.0),
+        p(30.0, 0.0),
+        p(30.0, 29.0),
+        p(29.0, 30.0),
+        p(0.0, 30.0),
+    ]);
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let result = create_taper_extrude_with_corner(
+        &mut k,
+        &refs,
+        d,
+        45.0,
+        3,
+        OffsetCornerType::LinearExtension,
+    )
+    .unwrap();
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
     };
     assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
-    // at a corner of a short wall, the walls that close
-    let corners = [p(0.0, 0.0), p(20.0, 0.0), p(20.0, 2.0), p(0.0, 2.0)];
-    assert!(
-        corners.iter().any(|c| c.distance(refusal.corner) <= 1e-12),
-        "{refusal:?}"
-    );
+    let at = Vec3::new(30.0 - d, 30.0 - d, d);
+    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
 }
 
 /// A 3-4-5 triangle drafted 45 degrees in: every wall's section shrinks to the incentre
@@ -366,10 +443,10 @@ fn a_drafted_rectangle_has_six_faces() {
 /// wall), so its area is pi r^2 / 2 + d sqrt(r^2 - d^2) + r^2 asin(d / r); Simpson's rule
 /// over the height.
 fn half_disc_cone_volume() -> f64 {
-    let o = 3.0_f64.to_radians().tan();
+    let o = det::tan(3.0_f64.to_radians());
     let area = |t: f64| {
         let (r, d) = (20.0 + t * o, t * o);
-        std::f64::consts::PI * r * r / 2.0 + d * (r * r - d * d).sqrt() + r * r * (d / r).asin()
+        std::f64::consts::PI * r * r / 2.0 + d * (r * r - d * d).sqrt() + r * r * det::asin(d / r)
     };
     let n = 200;
     let h = 10.0 / f64::from(n);
@@ -529,4 +606,159 @@ fn walls_meeting_across_the_offset_method_are_refused_where_they_meet() {
     )
     .unwrap();
     solid(&k, result);
+}
+
+/// A corner of a chain of lines, rounded to `r` (0 for sharp).
+type Corner = (Vec3, f64);
+
+/// The closed counterclockwise outline through `corners` (every angle a right one), each
+/// rounded to its radius by an arc tangent to both sides.
+fn rounded_outline(k: &Kernel, corners: &[Corner]) -> Vec<Curve> {
+    let n = corners.len();
+    let way = |i: usize| {
+        (corners[(i + 1) % n].0 - corners[i % n].0)
+            .unitize()
+            .unwrap()
+    };
+    let mut curves = Vec::new();
+    for i in 0..n {
+        let ((a, ra), (b, rb)) = (corners[i], corners[(i + 1) % n]);
+        let (u, v) = (way(i), way(i + 1));
+        let end = b - rb * u;
+        curves.push(Curve::from(
+            Line::create_line_segment(3, a + ra * u, end, None).unwrap(),
+        ));
+        if rb > 0.0 {
+            // the round's middle lies r / sqrt 2 either way from its centre
+            let mid = end + rb * v + rb * std::f64::consts::FRAC_1_SQRT_2 * (u - v);
+            let arc = Ellipse::circle_from_3_points(k, end, mid, b + rb * v, 3, false).unwrap();
+            curves.push(Curve::from(arc));
+        }
+    }
+    curves
+}
+
+/// The outline of a U 1 thick about the open path (0, 0), (0, 20), (`w`, 20), (`w`, `foot`),
+/// the path's corners rounded 1: 1.5 outside and 0.5 inside.
+fn thin_u(k: &Kernel, w: f64, foot: f64) -> Vec<Curve> {
+    rounded_outline(
+        k,
+        &[
+            (p(-0.5, 0.0), 0.0),
+            (p(0.5, 0.0), 0.0),
+            (p(0.5, 19.5), 0.5),
+            (p(w - 0.5, 19.5), 0.5),
+            (p(w - 0.5, foot), 0.0),
+            (p(w + 0.5, foot), 0.0),
+            (p(w + 0.5, 20.5), 1.5),
+            (p(-0.5, 20.5), 1.5),
+        ],
+    )
+}
+
+/// The integral over d from 0 to `d` of what the four rounds of [`thin_u`] add to its sharp
+/// outline moved out by d. A right corner rounded to r holds (1 - pi/4) r^2 between the arc
+/// and the corner: the outside rounds, of radius 1.5 + d, leave theirs out, and the inside
+/// ones, of radius 0.5 - d until that is used up, fill theirs.
+fn u_rounds(d: f64) -> f64 {
+    let cube = |x: f64| x * x * x;
+    let used = 0.5 - d.min(0.5);
+    2.0 * (1.0 - 0.25 * std::f64::consts::PI) * (cube(0.5) - cube(used) - cube(1.5 + d) + cube(1.5))
+        / 3.0
+}
+
+/// #38114: a U 1 thick, its corners rounded 1, drafted out over 10. The inside rounds, 0.5,
+/// are used up where d = z tan(angle) reaches 0.5, and the corners go on sharp from there.
+///
+/// Moved out by d, the sharp U is 1 + 2d thick along a middle line of 20 + d, 30, and
+/// 20 + d, so its section is (1 + 2d)(70 + 2d) = 70 + 142 d + 4 d^2, and with dz = dd / t
+/// and D = 10 t the solid is (70 D + 71 D^2 + 4/3 D^3 + rounds(D)) / t. At 5 degrees the
+/// rounds last 5.715 of the height, at 2 degrees all of it, and at tan = 0.05 they end just at
+/// the far end. The walls are the outline's 8 lines and 4 rounds, with 2 caps.
+#[test]
+fn an_inside_round_used_up_before_the_far_end_goes_on_as_a_sharp_corner() {
+    let slope = |degrees: f64| det::tan(degrees.to_radians());
+    for corner in [
+        OffsetCornerType::LinearExtension,
+        OffsetCornerType::CurveExtension,
+    ] {
+        for (t, height) in [
+            (slope(2.0), 10.0),
+            (slope(5.0), 10.0),
+            (slope(5.0), -10.0),
+            (0.05, 10.0),
+        ] {
+            let mut k = kernel();
+            let curves = thin_u(&k, 30.0, 0.0);
+            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+            let result = create_taper_extrude_with_corner(
+                &mut k,
+                &refs,
+                height,
+                -det::atan(t).to_degrees(),
+                3,
+                corner,
+            )
+            .unwrap();
+            let (faces, v) = solid(&k, result);
+            assert_eq!(faces, 14, "slope {t} over {height}");
+            let d = 10.0 * t;
+            let sharp = 70.0 * d + 71.0 * d * d + 4.0 / 3.0 * d * d * d;
+            assert_rel(v, (sharp + u_rounds(d)) / t, 1e-9);
+        }
+    }
+}
+
+/// The same on an outside round: a 20 x 10 block with one corner rounded 0.5, drafted 5
+/// degrees in over 10. The section is (20 - 2d)(10 - 2d) = 200 - 60 d + 4 d^2 less
+/// (1 - pi/4)(0.5 - d)^2 while the round lasts, which is (1 - pi/4) 0.5^3 / 3 in all.
+#[test]
+fn an_outside_round_used_up_by_an_inward_draft_goes_on_as_a_sharp_corner() {
+    let mut k = kernel();
+    let corners = [
+        (p(0.0, 0.0), 0.0),
+        (p(20.0, 0.0), 0.5),
+        (p(20.0, 10.0), 0.0),
+        (p(0.0, 10.0), 0.0),
+    ];
+    let curves = rounded_outline(&k, &corners);
+    let (faces, v) = built(&mut k, &curves, 5.0, OffsetCornerType::LinearExtension);
+    assert_eq!(faces, 7);
+    let t = det::tan(5.0_f64.to_radians());
+    let d = 10.0 * t;
+    let sharp = 200.0 * d - 30.0 * d * d + 4.0 / 3.0 * d * d * d;
+    let round = (1.0 - 0.25 * std::f64::consts::PI) * 0.125 / 3.0;
+    assert_rel(v, (sharp - round) / t, 1e-9);
+}
+
+/// A U with its legs 4 apart drafted out 20 degrees: the inside rounds are used up at
+/// d = 0.5, and the slot between the legs, 3 wide, closes at d = 1.5.
+///
+/// With both feet level the slot is gone there, and the section goes on as one block. Until
+/// then it is (1 + 2d)(44 + 2d) = 44 + 90 d + 4 d^2, from there on
+/// (5 + 2d)(20.5 + 2d) = 102.5 + 51 d + 4 d^2, both 188 at d = 1.5.
+///
+/// With one foot 5 higher than the other the legs meet where the rest of the slot's mouth is
+/// open. That is refused at the point and the depth where they meet: in the middle, at the
+/// slot's end, y = 19.5 - 1.5, and at the height 1.5 / tan 20.
+#[test]
+fn a_slot_closing_above_its_used_up_rounds_closes_or_is_refused_at_its_depth() {
+    let mut k = kernel();
+    let t = det::tan(20.0_f64.to_radians());
+    let level = thin_u(&k, 4.0, 0.0);
+    let (_, v) = built(&mut k, &level, -20.0, OffsetCornerType::LinearExtension);
+    let d = 10.0 * t;
+    let open = 44.0 * 1.5 + 45.0 * 2.25 + 4.0 / 3.0 * 3.375;
+    let block = |d: f64| 102.5 * d + 25.5 * d * d + 4.0 / 3.0 * d * d * d;
+    let want = (open + block(d) - block(1.5) + u_rounds(d)) / t;
+    assert_rel(v, want, 1e-9);
+
+    let uneven = thin_u(&k, 4.0, 5.0);
+    let result = taper(&mut k, &uneven, -20.0, OffsetCornerType::LinearExtension);
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
+    };
+    assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
+    let at = Vec3::new(2.0, 18.0, 1.5 / t);
+    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
 }
