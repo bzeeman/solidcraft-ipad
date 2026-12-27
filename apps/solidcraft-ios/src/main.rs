@@ -332,7 +332,7 @@ mod ios {
                 }
                 // A finger cannot be put back at the other edge of the view, as a mouse's pointer
                 // is when an orbit carries it there.
-                app.preferences.orbit_cursor_wrap = false;
+                app.preferences.navigation.orbit_cursor_wrap = false;
                 app.session.doc_mut().name = "Sample Plate".into();
                 app.session.mark_saved();
                 app.session.undo.clear();
