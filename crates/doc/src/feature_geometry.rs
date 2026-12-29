@@ -4,7 +4,7 @@
 //! The walk (`crate::walk`) is behind `transform_geometry`, `face_points`, `profile_sels` and
 //! `point_expr`.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::walk::Walk;
 use crate::{FeatureKind, PointExpr, ProfileSel};
@@ -15,9 +15,9 @@ pub fn restored_thread_pick(saved: Vec3, resolved: Vec3) -> Vec3 {
     let saved_coords = [saved.x, saved.y, saved.z];
     let resolved_coords = [resolved.x, resolved.y, resolved.z];
     let (Ok(change), Ok(saved_scale), Ok(resolved_scale)) = (
-        solidcraft_kernel::services::point_distance(saved_coords, resolved_coords),
-        solidcraft_kernel::services::point_distance(saved_coords, [0.0; 3]),
-        solidcraft_kernel::services::point_distance(resolved_coords, [0.0; 3]),
+        solidcraft_kernel::points::point_distance(saved_coords, resolved_coords),
+        solidcraft_kernel::points::point_distance(saved_coords, [0.0; 3]),
+        solidcraft_kernel::points::point_distance(resolved_coords, [0.0; 3]),
     ) else {
         return resolved;
     };
@@ -60,6 +60,17 @@ impl FeatureKind {
         v
     }
 
+    /// The fields of the picks a feature that names no body finds its body by. A patch's `points` are
+    /// not: they only guide its surface.
+    pub const BODY_PICKS: [&'static str; 4] = ["faces", "face", "edges", "position"];
+
+    /// Whether `edited` names no body either and has the same picks to find it by: a saved feature
+    /// edited so stays on the body it was made on ([`crate::Feature::exact_box_pick`]).
+    pub fn finds_body_as(&self, edited: &FeatureKind) -> bool {
+        let (Ok(was), Ok(now)) = (serde_json::to_value(self), serde_json::to_value(edited)) else { return false };
+        now.get("body").is_none_or(serde_json::Value::is_null) && Self::BODY_PICKS.iter().all(|field| was.get(field) == now.get(field))
+    }
+
     /// Read-only view of [`FeatureKind::face_points_mut`].
     pub fn face_points(&self) -> Vec<Vec3> {
         let mut v = Vec::new();
@@ -77,26 +88,36 @@ impl FeatureKind {
     /// the stored one (#16661). A field this lists but the kind has no point in is harmless.
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
-            FeatureKind::Shell { .. }
+            FeatureKind::Fillet { .. }
+            | FeatureKind::Shell { .. }
             | FeatureKind::Draft { .. }
             | FeatureKind::OffsetFace { .. }
             | FeatureKind::DeleteFace { .. }
             | FeatureKind::ReplaceFace { .. }
             | FeatureKind::SurfaceOffset { .. }
+            | FeatureKind::SurfaceMidsurface { .. }
             | FeatureKind::SurfaceMatch { .. }
-            | FeatureKind::SurfaceFair { .. } => &["faces"],
-            FeatureKind::SplitFace { .. } => &["faces", "tool"],
+            | FeatureKind::SurfaceFair { .. }
+            | FeatureKind::SurfaceRebuild { .. }
+            | FeatureKind::SurfaceConvertToNurbs { .. }
+            | FeatureKind::SurfaceMorph { .. }
+            | FeatureKind::Pattern { .. } => &["faces"],
+            FeatureKind::PartingDraft { .. } => &["exclude"],
+            FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
+            FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
             FeatureKind::Hole { .. } => &["position", "to"],
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
+            FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
             FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {
                 &["face"]
             }
-            FeatureKind::Emboss { .. } => &["face"],
+            FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
+            FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
-            FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from"],
+            FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
             FeatureKind::SurfaceExtend { .. } => &["up_to"],
             _ => &[],
         }
@@ -108,24 +129,43 @@ impl FeatureKind {
     /// that body.
     pub fn face_body(&self) -> Option<&str> {
         match self {
-            FeatureKind::Shell { body, .. }
+            FeatureKind::Fillet { body, .. }
+            | FeatureKind::Shell { body, .. }
+            | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
-            | FeatureKind::SplitFace { body, .. }
+            | FeatureKind::PartingDraft { body, .. }
+            | FeatureKind::Dogbone { body, .. }
             | FeatureKind::OffsetFace { body, .. }
             | FeatureKind::DeleteFace { body, .. }
             | FeatureKind::ReplaceFace { body, .. }
             | FeatureKind::SurfaceOffset { body, .. }
+            | FeatureKind::SurfaceMidsurface { body, .. }
             | FeatureKind::Boss { body, .. }
             | FeatureKind::Lip { body, .. }
             | FeatureKind::SnapFit { body, .. }
             | FeatureKind::Rest { body, .. } => body.as_deref(),
-            FeatureKind::SheetConvert { body, .. }
+            FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() => body.as_deref(),
+            FeatureKind::TransformFace { body, .. }
+            | FeatureKind::SheetConvert { body, .. }
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
-            | FeatureKind::SurfaceRuled { body, .. } => Some(body.as_ref()),
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::SurfaceConvertToNurbs { body, .. }
+            | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
+            FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => faces_body.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether face point `slot` of a Shaft Spline, in the order the geometry walk gives its points, is a face
+    /// the teeth start from (`shaft_start`, `bore_start`). Such a face only says which end of the round face the
+    /// teeth start at, and the point saved for it says so as well.
+    pub fn spline_start_slot(&self, slot: usize) -> bool {
+        let FeatureKind::ShaftSpline { shaft, shaft_start, bore, bore_start, .. } = self else { return false };
+        let points = [(shaft.is_some(), false), (shaft_start.is_some(), true), (bore.is_some(), false), (bore_start.is_some(), true)];
+        points.into_iter().filter(|(given, _)| *given).nth(slot).is_some_and(|(_, start)| start)
     }
 
     /// The recorded body for a Thread target face slot; its optional Up To face has no target body.
@@ -137,6 +177,39 @@ impl FeatureKind {
         }
         let index = if slot == 0 { 0 } else { slot.checked_sub(usize::from(has_up_to))? };
         target_bodies.get(index).map(AsRef::as_ref)
+    }
+
+    /// Whether face point `slot` of a Thread picks a face to thread (its first face and each
+    /// added one), not its optional Up To face.
+    pub fn thread_face_slot(&self, slot: usize) -> bool {
+        let FeatureKind::Thread { up_to, .. } = self else { return false };
+        !(slot == 1 && matches!(up_to, Some(crate::ThreadLimit::Face(_))))
+    }
+
+    /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, and the
+    /// tool face of Split Face, Surface Trim and Surface Extend. The point is named, and found again, on that body only.
+    pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
+        match self {
+            FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
+                0 => Some(a.body.0.as_str()),
+                1 => Some(b.body.0.as_str()),
+                _ => None,
+            },
+            FeatureKind::SplitFace { faces, face_bodies, tool, .. } => {
+                if slot == faces.len() {
+                    tool.as_ref().map(|tool| tool.body.as_ref())
+                } else {
+                    face_bodies.get(slot).map(AsRef::as_ref)
+                }
+            }
+            FeatureKind::SurfaceTrim { tool: Some(face), .. } | FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(face)), .. }
+                if slot == 0 =>
+            {
+                Some(face.body.as_ref())
+            }
+            _ => self.thread_target_body(slot),
+        }
     }
 
     /// The feature's profile selections, each with its sketch.
@@ -159,6 +232,21 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// Whether a pick inside the feature's definition (a construction's reference, a plane, an
+    /// axis on the model, a To object) stands on a point or curve of sketch `sketch`, which it
+    /// holds by that point's or curve's id, or on a face, edge or vertex whose persistent name
+    /// contains `face`. Neither is among [`FeatureKind::input_sketches`] or the feature's own
+    /// face and edge names. A pick nested too deep to read counts as one.
+    pub fn picks_named(&self, sketch: u64, face: &str) -> bool {
+        let mut found = false;
+        self.walk_geometry(&mut |g| match g {
+            Geo::Construct(g) => found |= g.picks_named(sketch, face, 0),
+            Geo::Plane(p) => found |= p.picks_named(sketch, face, 0),
+            _ => {}
+        });
+        found
     }
 
     /// A primitive's placement point (length expressions). Its coordinates are not inputs:

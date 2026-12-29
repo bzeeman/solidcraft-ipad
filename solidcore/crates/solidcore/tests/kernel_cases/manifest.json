@@ -547,7 +547,7 @@
     {
       "case": "history/cov-timeline-move-to-group-non-contiguous-refused",
       "why": [
-        "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: timeline folder `R` must contain one contiguous run of features"
+        "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))"
       ]
     },
     {
@@ -1540,6 +1540,18 @@
       "case": "surfaces/cov-untrim-face-without-holes-refused",
       "why": [
         "no kernel operation ran before the failure: step 5 (surface.untrim): invalid input: the face has no holes to remove (restore its outer boundary instead)"
+      ]
+    },
+    {
+      "case": "sweeps/20499-revolve-two-sided-130-40",
+      "why": [
+        "no kernel operation made a body the case ends with"
+      ]
+    },
+    {
+      "case": "sweeps/20499-revolve-two-sided-40-130",
+      "why": [
+        "no kernel operation made a body the case ends with"
       ]
     },
     {
