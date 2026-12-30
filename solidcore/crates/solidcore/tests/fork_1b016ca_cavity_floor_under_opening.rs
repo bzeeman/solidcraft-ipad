@@ -16,6 +16,11 @@
 //! 587.5. The same rib standing 0.6 in (past the moved wall) has no such region and
 //! shells to the same volume.
 //!
+//! tangency-labs/solidcraft#41714: that floor lies 0.15 from the block's wall x = 0, not the 0.5
+//! asked for. Where the ledge between that wall and the opening is flat, the cavity ends at the
+//! ledge's own level instead: x 0.15..0.5, y 2.5..17.5, z 4.5..5 (2.625) stays solid, and the shell
+//! is 590.125.
+//!
 //! tangency-labs/solidcore#3329: a region the loops wind round the other way that lies
 //! under no opening is not the cavity's floor. A drafted boss (45°) whose foot stands 0.2
 //! in from the base's outer wall, shelled 0.5 open at the boss's top: the base top's offset
@@ -33,6 +38,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
@@ -69,9 +75,9 @@ fn shell_options() -> ShellOptions {
 }
 
 /// The part shelled 0.5 inward open at the rib's outer side, under `fixes`.
-fn shell(fixes: &UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
+fn shell(fixes: UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = ribbed(&mut k, inset);
     part.refresh_cached_topology();
     let open = planar_faces_at(&k, &part, 0, inset);
@@ -91,20 +97,20 @@ fn shell(fixes: &UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
     Ok((manifold, volume(&k, &mut wall)?))
 }
 
-/// The floor under the opening is kept: the shell is the closed form (a759622's touch
-/// refusal does not reach this case).
+/// The cavity is closed under the opening, a full wall from the block's side: the shell is the
+/// closed form (a759622's touch refusal does not reach this case).
 #[test]
-fn floor_under_the_opening_is_kept() {
-    let (manifold, v) = shell(&UpstreamFixes::default(), 0.15).unwrap();
+fn the_cavity_under_the_opening_keeps_a_full_wall() {
+    let (manifold, v) = shell(UpstreamFixes::default(), 0.15).unwrap();
     assert!(manifold);
-    assert!((v - 587.5).abs() <= 1e-9 * 587.5, "{v}");
+    assert!((v - 590.125).abs() <= 1e-9 * 590.125, "{v}");
 }
 
 /// Control: the rib 0.6 in, past the moved wall, has loops that do not cross; the shell
-/// has the same closed form.
+/// is the plain closed form, 587.5.
 #[test]
 fn rib_past_the_moved_wall_is_unchanged() {
-    let (manifold, v) = shell(&UpstreamFixes::default(), 0.6).unwrap();
+    let (manifold, v) = shell(UpstreamFixes::default(), 0.6).unwrap();
     assert!(manifold);
     assert!((v - 587.5).abs() <= 1e-9 * 587.5, "{v}");
 }
@@ -169,8 +175,8 @@ fn region_under_no_opening_is_not_kept() {
     let a = 3.0 - 0.5 * 2.0_f64.sqrt();
     let body = 16.0 * 6.4 * 4.0 + 104.0 / 3.0;
     let cavity = 243.0
-        + 5.4 * ((a + 0.5).powi(2) - 2.7_f64.powi(2))
-        + 4.0 / 3.0 * (2.7_f64.powi(3) - (a - 2.0).powi(3));
+        + 5.4 * (det::powi(a + 0.5, 2) - det::powi(2.7_f64, 2))
+        + 4.0 / 3.0 * (det::powi(2.7_f64, 3) - det::powi(a - 2.0, 3));
     let want = body - cavity;
     let v = volume(&k, &mut wall).unwrap();
     assert!((v - want).abs() <= 1e-9 * want, "{v} against {want}");
@@ -245,7 +251,7 @@ fn round_past_a_curved_wall_meets_it() {
     );
     for v in wall.vertices().ids().collect::<Vec<_>>() {
         let p = wall.vertex(v).unwrap().point;
-        let r = p.x.hypot(p.y);
+        let r = det::hypot(p.x, p.y);
         assert!(
             p.z >= -1e-6 || r <= 4.5 + 1e-6 || r >= 5.0 - 1e-6,
             "a vertex inside the wall: {p:?}"
@@ -254,22 +260,22 @@ fn round_past_a_curved_wall_meets_it() {
     let pi = core::f64::consts::PI;
     let n = 200_000;
     let ring = simpson(
-        |rho| 2.0 * pi * rho * (1.2 - (1.44 - (rho - 2.4).powi(2)).max(0.0).sqrt()),
+        |rho| 2.0 * pi * rho * (1.2 - (1.44 - det::powi(rho - 2.4, 2)).max(0.0).sqrt()),
         1.2,
         2.4,
         n,
     );
     let body = pi * 25.0 * 10.0 + pi * 1.44 * 10.0 + ring;
     let around = |rho: f64| {
-        let c = (4.5_f64.powi(2) - 2.5_f64.powi(2) - rho * rho) / (2.0 * 2.5 * rho);
+        let c = (det::powi(4.5_f64, 2) - det::powi(2.5_f64, 2) - rho * rho) / (2.0 * 2.5 * rho);
         if c >= 1.0 {
             2.0 * pi
         } else {
-            2.0 * pi - 2.0 * c.acos()
+            2.0 * pi - 2.0 * det::acos(c)
         }
     };
     let moved_ring = simpson(
-        |rho| rho * around(rho) * (1.7 - (2.89 - (rho - 2.4).powi(2)).max(0.0).sqrt()),
+        |rho| rho * around(rho) * (1.7 - (2.89 - det::powi(rho - 2.4, 2)).max(0.0).sqrt()),
         0.7,
         2.4,
         n,

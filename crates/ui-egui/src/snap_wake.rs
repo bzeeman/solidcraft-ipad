@@ -4,15 +4,16 @@
 //! glyphs and picked like vertices from further away, so a centre in empty space can be clicked.
 //! Sketch tools that place points take them too (#11229): a 2D tool's point lands on the
 //! sketch plane where the snap point projects to, a 3D sketch tool's on the point itself.
-//! On by default; the `snap_points` preference turns them off.
-//! They stay awake across empty space and faces, and sleep when another edge or curve is hovered
-//! (a face only replaces a face's points), or when the input stops taking them.
+//! On by default; `snap_points` turns hover snapping off. Hover snaps stay awake across empty
+//! space and faces, and sleep when another edge or curve is hovered (a face only replaces a
+//! face's points), or when the input stops taking them. An explicit face-pivot pick instead
+//! shows just the selected face's points from the start, independent of hover and that preference.
 
+use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::snap::{SnapKind, SnapPoint};
+use solidcraft_engine::snap::{JointSlot, SnapKind, SnapPoint};
 
 use crate::SolveApp;
 use crate::viewport::{Hit, Proj};
@@ -37,6 +38,8 @@ pub struct Woken {
     /// a hole's circle the pointer is on its way to the centre, whatever shows through the hole
     /// (#11476).
     pub rims: Vec<(Vec3, Vec3)>,
+    /// Keep the slot's face with its middle so a hover never rereads the body's holes.
+    pub slots: Vec<JointSlot>,
     /// The design's revision the points were found in: an edit, undo or redo sleeps them.
     pub revision: u64,
 }
@@ -46,11 +49,33 @@ impl Woken {
     pub fn has(&self, sel: &Sel) -> bool {
         [&self.item, &self.face].into_iter().flatten().any(|w| same_item(w, sel))
     }
+
+    /// Only the body that offered a slot middle can supply the joint's normal.
+    pub(crate) fn slot(&self, sel: &Sel) -> Option<&JointSlot> {
+        let Sel::Vertex { body, point } = sel else { return None };
+        self.slots.iter().find(|slot| &slot.point.body == body && &slot.point.at == point)
+    }
+
+    /// Only this item's handles, without any contributed by a second face.
+    fn only_item(&self, item: &Sel, revision: u64) -> bool {
+        self.revision == revision && self.face.is_none() && self.item.as_ref().is_some_and(|w| same_item(w, item))
+    }
 }
 
 /// Whether snap points are on and the active dialog input or sketch tool takes them.
 pub fn wanted(app: &SolveApp) -> bool {
-    app.preferences.snap_points && (input_takes(app) || sketch_drawing(app))
+    pivot_face(app).is_some() || (app.preferences.snap_points && (input_takes(app) || sketch_drawing(app)))
+}
+
+/// The only source of point handles while picking an explicit Transform Face pivot.
+pub(crate) fn pivot_face(app: &SolveApp) -> Option<&Sel> {
+    app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_face)
+}
+
+/// Validate a committed pick, including one sent directly to the dialog before its first frame.
+pub(crate) fn is_face_snap(s: &solidcraft_engine::Session, face: &Sel, pick: &Sel) -> bool {
+    matches!((face, pick), (Sel::Face { body, .. }, Sel::Vertex { body: owner, point })
+        if body == owner && solidcraft_engine::snap::snap_points(s, face).iter().any(|p| p.at == *point))
 }
 
 /// Whether the active dialog input takes snap points (Move, Align, Measure, joints).
@@ -60,6 +85,17 @@ fn input_takes(app: &SolveApp) -> bool {
     let Some(d) = app.dialog.as_ref() else { return false };
     let joint = crate::dialogs_assembly::takes_snaps(d);
     d.active_input().is_some_and(|i| i.accept & crate::selection::SNAP_POINTS != 0) && !(joint && app.ui.pick_off.iter().any(|x| x == "vertices"))
+}
+
+/// Whether the active dialog input is a field for one point of the model (`SelInput::point`)
+/// whose command keeps the point picked. Cell Grid and Living Hinge save only where it is, so
+/// the middle of an edge is not offered there: it would not follow the edge.
+fn keeps_point(app: &SolveApp) -> bool {
+    use crate::dialogs::Kind;
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
+            && d.active_input().is_some_and(|i| i.purpose == crate::selection::Purpose::Point)
+    })
 }
 
 /// Whether a sketch tool that places points is active (2D or 3D).
@@ -112,7 +148,9 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 ///
 /// A sketch curve under the pointer wakes its points even where the input doesn't take the
 /// curve itself (Move's points), so it is looked for among all the hits (`hits`), not only the
-/// hover.
+/// hover. So does an edge in a field that keeps one point of the model ([`keeps_point`]) and takes
+/// no edges: the hover never holds a straight one there, and its middle could not be picked
+/// (#39319).
 ///
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that
 /// isn't a woken point, stands for the flat face beside it ([`face_context`]; `hits` again),
@@ -128,6 +166,18 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     // An edit, undo or redo sleeps the woken points, whatever is under the pointer now.
     if app.viewport.woken.revision != app.session.revision {
         app.viewport.woken = Woken { revision: app.session.revision, ..Woken::default() };
+    }
+    if let Some(face) = pivot_face(app) {
+        if app.viewport.woken.only_item(face, app.session.revision) {
+            return;
+        }
+        app.viewport.woken = Woken {
+            points: solidcraft_engine::snap::snap_points(&app.session, face),
+            item: Some(face.clone()),
+            revision: app.session.revision,
+            ..Woken::default()
+        };
+        return;
     }
     if keep && input_takes(app) && app.viewport.woken.item.is_some() {
         return;
@@ -146,8 +196,12 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
         Some(h) => item_of(app, h),
         None => None,
     };
-    let curve = hits.iter().find_map(|h| item_of(app, h)).filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }));
-    let Some(item) = curve.or(hovered) else { return };
+    let edges = keeps_point(app);
+    let under = hits
+        .iter()
+        .find_map(|h| item_of(app, h))
+        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || (edges && matches!(i, Sel::Edge { .. })));
+    let Some(item) = under.or(hovered) else { return };
     if app.viewport.woken.has(&item) || app.viewport.woken.kept_over.as_ref().is_some_and(|k| same_item(k, &item)) {
         return;
     }
@@ -158,25 +212,26 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     }
     // Crossing a face of the rim's own body on the way to its centre keeps the rim's points and
     // adds the face's; a face of another body sleeps them and wakes its own.
-    let (points, rims) = offered(app, &item);
+    let offered_item = offered(app, &item);
     if let Sel::Face { body: face_body, .. } = &item
         && let Some(rim) = app.viewport.woken.item.clone().filter(|w| matches!(w, Sel::Edge { body, .. } if body == face_body))
     {
         // The rim's own points, without any an earlier crossed face added; then this face's.
-        let (rim_points, rim_rims) = offered(app, &rim);
+        let rim_points = offered(app, &rim);
         let w = &mut app.viewport.woken;
-        w.points = rim_points;
+        w.points = rim_points.points;
         // Only the face's own points are remembered as the face's: a point the rim already
         // shows there stays the rim's, as it is drawn and picked.
         let mut added = Vec::new();
-        for p in points {
+        for p in offered_item.points {
             let tol = 1e-6 * (1.0 + p.at.x.abs().max(p.at.y.abs()).max(p.at.z.abs()));
             if !w.points.iter().any(|q| (q.at.x - p.at.x).abs() <= tol && (q.at.y - p.at.y).abs() <= tol && (q.at.z - p.at.z).abs() <= tol) {
                 added.push(p);
             }
         }
         w.points.extend(added.iter().cloned());
-        w.rims = rim_rims.into_iter().chain(rims).collect();
+        w.rims = rim_points.rims.into_iter().chain(offered_item.rims).collect();
+        w.slots = offered_item.slots.into_iter().filter(|slot| added.iter().any(|p| p.at == slot.point.at)).collect();
         w.face = Some(item.clone());
         remember(app, &item, &added);
         return;
@@ -184,21 +239,33 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     // An item that offers nothing the woken points lack (a hole's rim after its wall, a woken
     // face's own edge) keeps them; it is remembered, so it is not asked again while it stays
     // under the pointer.
-    let within = |a: &[SnapPoint], b: &[SnapPoint]| a.iter().all(|x| b.iter().any(|y| y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())));
-    if !app.viewport.woken.points.is_empty() && within(&points, &app.viewport.woken.points) {
+    // Coincident copies can offer identical points. A slot still belongs to the hovered copy.
+    let slot = !offered_item.slots.is_empty() || !app.viewport.woken.slots.is_empty();
+    let within = |a: &[SnapPoint], b: &[SnapPoint]| {
+        a.iter().all(|x| b.iter().any(|y| (!slot || x.body == y.body) && y.at.dist(x.at) <= 1e-6 * (1.0 + x.at.len())))
+    };
+    if !app.viewport.woken.points.is_empty() && within(&offered_item.points, &app.viewport.woken.points) {
         app.viewport.woken.kept_over = Some(item);
         return;
     }
-    remember(app, &item, &points);
-    app.viewport.woken = Woken { item: Some(item), face: None, points, kept_over: None, rims, revision: app.session.revision };
+    remember(app, &item, &offered_item.points);
+    app.viewport.woken = offered_item;
 }
 
 /// The points an item offers, found where the design keeps it ([`in_model`]), and the holes'
 /// centres among them, each with a point on its rim (#11476).
-fn offered(app: &SolveApp, item: &Sel) -> (Vec<SnapPoint>, Vec<(Vec3, Vec3)>) {
-    let from = solidcraft_engine::snap::snap_points_from(&app.session, &in_model(app, item));
-    let rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
-    (from.into_iter().map(|(p, _)| p).collect(), rims)
+fn offered(app: &SolveApp, item: &Sel) -> Woken {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let model = in_model(app, item);
+    let from = solidcraft_engine::snap::snap_points_from(&app.session, &model);
+    let mut w = Woken { item: Some(item.clone()), revision: app.session.revision, ..Default::default() };
+    if joint_input(app) && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_) | Asm::JointOrigin { .. }))) {
+        w.slots = solidcraft_engine::snap::joint_slot_points(&app.session, &model, &from);
+    }
+    w.rims = from.iter().filter(|(p, _)| p.kind == SnapKind::Centre).filter_map(|(p, source)| source.edge.map(|e| (p.at, e))).collect();
+    w.points = from.into_iter().map(|(p, _)| p).chain(w.slots.iter().map(|slot| slot.point.clone())).collect();
+    w
 }
 
 /// Whether the active input takes joint origins (Joint, Joint Origin, Motion Trace).
@@ -321,6 +388,10 @@ fn in_model(app: &SolveApp, item: &Sel) -> Sel {
 /// The woken points where they show: a point of a body a Move dialog moves is where the move
 /// so far draws that body, not where the design keeps it.
 pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
+    // A control-channel pick between frames must not see the previous input's handles.
+    if pivot_face(app).is_some_and(|face| !app.viewport.woken.only_item(face, app.session.revision)) {
+        return Vec::new();
+    }
     let moved = crate::dialogs_move::chained(app);
     let at = |p: &SnapPoint| match &moved {
         Some((bodies, m)) if bodies.contains(&p.body) => solidcraft_engine::doc::apply_point(m, p.at),
@@ -332,7 +403,7 @@ pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
     {
         return Vec::new();
     }
-    app.viewport.woken.points.iter().filter(|p| p.body.is_empty() || app.body_visible(&p.body)).map(|p| (at(p), p)).collect()
+    app.viewport.woken.points.iter().filter(|p| p.body.is_empty() || app.body_drawn(&p.body)).map(|p| (at(p), p)).collect()
 }
 
 /// The woken holes' rims (centre, point on the rim) where they show, as [`shown`] places the
@@ -392,30 +463,37 @@ pub fn draw(app: &SolveApp, painter: &Painter, proj: &Proj) {
     if !usable(app) {
         return;
     }
+    for (at, p) in shown(app) {
+        if let Some(c) = proj.to_screen(at) {
+            glyph(painter, c, p.kind);
+        }
+    }
+}
+
+/// A snap point's glyph at `c`: a centre's cross in a ring, a face centre's dot in a ring, a
+/// middle's triangle and an end's square (a vertex draws none: the vertex shows).
+pub(crate) fn glyph(painter: &Painter, c: Pos2, kind: SnapKind) {
     let t = Tokens::get();
     let line = Stroke::new(1.5, t.hover_edge);
-    for (at, p) in shown(app) {
-        let Some(c) = proj.to_screen(at) else { continue };
-        let r = 5.0;
-        match p.kind {
-            SnapKind::Centre => {
-                painter.circle(c, r, t.hover_edge_halo, line);
-                painter.line_segment([c - egui::vec2(r + 3.0, 0.0), c + egui::vec2(r + 3.0, 0.0)], line);
-                painter.line_segment([c - egui::vec2(0.0, r + 3.0), c + egui::vec2(0.0, r + 3.0)], line);
-            }
-            SnapKind::FaceCentre => {
-                painter.circle(c, r, t.hover_edge_halo, line);
-                painter.circle_filled(c, 1.5, t.hover_edge);
-            }
-            SnapKind::Middle => {
-                let pts = vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, r * 0.8), c + egui::vec2(-r, r * 0.8)];
-                painter.add(egui::Shape::convex_polygon(pts, t.hover_edge_halo, line));
-            }
-            SnapKind::End => {
-                painter.rect(egui::Rect::from_center_size(c, egui::vec2(r * 1.6, r * 1.6)), 0.0, t.hover_edge_halo, line, egui::StrokeKind::Middle);
-            }
-            SnapKind::Vertex => {}
+    let r = 5.0;
+    match kind {
+        SnapKind::Centre => {
+            painter.circle(c, r, t.hover_edge_halo, line);
+            painter.line_segment([c - egui::vec2(r + 3.0, 0.0), c + egui::vec2(r + 3.0, 0.0)], line);
+            painter.line_segment([c - egui::vec2(0.0, r + 3.0), c + egui::vec2(0.0, r + 3.0)], line);
         }
+        SnapKind::FaceCentre => {
+            painter.circle(c, r, t.hover_edge_halo, line);
+            painter.circle_filled(c, 1.5, t.hover_edge);
+        }
+        SnapKind::Middle => {
+            let pts = vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, r * 0.8), c + egui::vec2(-r, r * 0.8)];
+            painter.add(egui::Shape::convex_polygon(pts, t.hover_edge_halo, line));
+        }
+        SnapKind::End => {
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(r * 1.6, r * 1.6)), 0.0, t.hover_edge_halo, line, egui::StrokeKind::Middle);
+        }
+        SnapKind::Vertex => {}
     }
 }
 

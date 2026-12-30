@@ -1,5 +1,5 @@
 //! Section clipping contract. Explicit planes use numerical millimetre coordinates.
-use super::{AxisDir, LengthExpr, Point3, present};
+use super::{AxisDir, LengthExpr, Point3, StringList, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,13 @@ pub enum Plane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
-    /// Required unless clearing. XY/XZ/YZ, construction name/id, or {origin?,normal}.
+    /// Follow the named construction plane (true), or place the given world cut relative to this support.
+    /// Requires a saved section. Omit to keep the cut fixed.
+    pub follow: Option<SectionReference>,
+    /// World X direction of the cut and pivot before storing them relative to the reference.
+    pub x_direction: Option<AxisDir>,
+    pub pivot: Option<Point3>,
+    /// XY/XZ/YZ, construction name/id, or {origin?,normal}. Defaults to the support frame with an explicit reference.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Plane")]
     pub plane: Option<Plane>,
@@ -22,6 +28,9 @@ pub struct SectionParams {
     /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
     pub at: Option<LengthExpr>,
     pub flip: Option<bool>,
+    /// Keep only a slab this thick about the plane, hiding both sides (0: just the cut), in
+    /// design units or an expression; without it the normal side alone is hidden.
+    pub slice: Option<LengthExpr>,
     pub hatch: Option<bool>,
     pub clear: Option<bool>,
     /// Add the plane to the section instead of replacing it (at most 6 planes).
@@ -36,7 +45,34 @@ pub struct SectionParams {
     pub show: Option<PlaneIds>,
     /// The Analysis folder's eye: false hides the planes on show until true brings them back.
     pub folder: Option<bool>,
+    /// Keep the plane made or moved as a saved section of this name (one plane, on show),
+    /// replacing a saved section of that name, in the same undo step.
+    pub save: Option<String>,
 }
+/// A one-time pick. A face or edge index is converted to persistent topology on save.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SectionReference {
+    Named(bool),
+    Construction {
+        feature: u64,
+        #[serde(default)]
+        path: Vec<u64>,
+    },
+    Face {
+        body: String,
+        face: usize,
+    },
+    Edge {
+        body: String,
+        edge: usize,
+    },
+    Saved {
+        saved: u64,
+        plane: u64,
+    },
+}
+
 /// One plane's id or a list of them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -54,6 +90,9 @@ pub struct Section {
     pub axis: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
+    /// A slice's thickness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<f64>,
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionResult {
@@ -67,8 +106,208 @@ pub struct SectionResult {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionPlaneState {
+    /// Attached planes always report whether this is only their last known location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     pub id: u64,
     pub origin: [f64; 3],
     pub normal: [f64; 3],
     pub hidden: bool,
+    /// A slice's thickness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slice: Option<f64>,
+}
+
+/// Keep the Section Analysis on show as a named one of the design (`inspect.section.save`). One
+/// undo step. A saved section of the same name is replaced.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionSaveParams {
+    /// The name, 1 to 128 characters once surrounding spaces are cut.
+    pub name: String,
+    /// Keep only this plane of the section (by id), as one on show, instead of the whole section.
+    pub plane: Option<u64>,
+}
+
+/// Show a saved section (`inspect.section.show`): in place of the one on show, or with `add`
+/// beside the planes on show.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionShowParams {
+    /// The saved section, by name.
+    pub section: String,
+    /// Add instead of replacing. Coincident fixed cuts share a slot. An attached cut shares
+    /// a slot only with the same saved plane, since different supports can move apart.
+    /// Each distinct cut counts towards the limit, even when the planes coincide.
+    pub add: Option<bool>,
+}
+
+/// A saved section by name (`inspect.section.delete`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionNamedParams {
+    /// The saved section, by name.
+    pub section: String,
+}
+
+/// Rename a saved section (`inspect.section.rename`). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionRenameParams {
+    /// The saved section to rename, by name.
+    pub section: String,
+    /// The new name, 1 to 128 characters once surrounding spaces are cut; no other saved
+    /// section may have it.
+    pub name: String,
+}
+
+/// `inspect.section.list` takes no parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionListParams {}
+
+/// What `inspect.section.save` and `inspect.section.rename` return.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionSaved {
+    /// The name the section is kept under.
+    pub section: String,
+    /// How many planes it holds, hidden ones included.
+    pub planes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `inspect.section.show` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionShown {
+    /// The saved section now on show.
+    pub section: String,
+    /// Every plane of the section by id, hidden ones included.
+    pub planes: Vec<SectionPlaneState>,
+    /// Whether the cut faces are hatched.
+    pub hatch: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `inspect.section.delete` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionDeleted {
+    /// The name of the saved section that is gone.
+    pub deleted: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One saved section, as `inspect.section.list` gives it.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionEntry {
+    pub id: u64,
+    pub name: String,
+    pub planes: Vec<SectionPlaneState>,
+    pub hatch: bool,
+}
+
+/// What `inspect.section.list` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionListResult {
+    /// The design's saved sections, in the order they were made.
+    pub sections: Vec<SectionEntry>,
+    /// The saved section the planes on show are exactly those of, if any.
+    pub shown: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Measure where a plane cuts the bodies (`inspect.section.measure`), without showing a section.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionMeasureParams {
+    /// XY/XZ/YZ, construction name/id, or {origin?,normal}.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Plane")]
+    pub plane: Option<Plane>,
+    /// Signed distance against the plane's normal, in design units or an expression.
+    pub offset: Option<LengthExpr>,
+    /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
+    pub at: Option<LengthExpr>,
+    /// The world bodies to measure, hidden or not (default: the visible bodies the plane cuts).
+    pub bodies: Option<StringList>,
+}
+
+/// What `inspect.section.measure` returns.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionMeasured {
+    /// A point on the plane.
+    pub origin: [f64; 3],
+    /// The plane's unit normal.
+    pub normal: [f64; 3],
+    /// The direction of the X axis the second moments are about: along the world's X as seen on the
+    /// plane, or its Y on a plane square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from the side the normal
+    /// points to.
+    pub y_axis: [f64; 3],
+    /// The area of the cut over every body measured.
+    pub area_mm2: f64,
+    /// The bodies measured.
+    pub bodies: Vec<SectionBody>,
+    /// The bodies left out of `area_mm2`, with why.
+    pub unmeasured: Vec<SectionUnmeasured>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One body's section.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionBody {
+    pub body: String,
+    /// The area of its regions, their holes taken away.
+    pub area_mm2: f64,
+    /// The length of every loop of its regions, outer loops and holes.
+    pub perimeter_mm: f64,
+    /// How many separate regions the section has.
+    pub region_count: usize,
+    /// The centre of area of its regions together, in the world (mm); left out without a region.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centroid: Option<[f64; 3]>,
+    /// The second moments of area of its regions together, about axes through `centroid`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_moments: Option<SecondMoments>,
+    pub regions: Vec<SectionRegion>,
+}
+
+/// One separate region of a body's section.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away.
+    pub area_mm2: f64,
+    /// The length of its outer loop and its holes.
+    pub perimeter_mm: f64,
+    /// Its centre of area, in the world (mm).
+    pub centroid: [f64; 3],
+    /// How many holes it has.
+    pub holes: usize,
+    /// Its second moments of area, about axes through its own centroid.
+    pub second_moments: SecondMoments,
+}
+
+/// Second moments of area about a centroid, along the reply's `x_axis` and `y_axis`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SecondMoments {
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
+}
+
+/// A body `inspect.section.measure` could not measure.
+#[derive(Serialize, JsonSchema)]
+pub struct SectionUnmeasured {
+    pub body: String,
+    pub reason: String,
 }

@@ -32,12 +32,30 @@ fn edge_moved(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, p: vec3<f32>) -> vec3
     return vec3<f32>(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 
+/// The outward normal `n` of a part's face where the placement puts it, also one that scales or
+/// mirrors; zero stays zero.
+fn normal_placed(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let c = cross(r1, r2);
+    let q = vec3<f32>(dot(c, n), dot(cross(r2, r0), n), dot(cross(r0, r1), n));
+    let l = length(q);
+    if (l < 1e-12) { return vec3<f32>(0.0); }
+    return q * (select(-1.0, 1.0, dot(r0, c) > 0.0) / l);
+}
+
 /// Segment `vertex_index / 6` of the part's shared edges at the instance's placement, in its
 /// edge colour (`EDGE_WIDTH` pixels wide).
 @vertex
 fn vs_edge_inst(@builtin(vertex_index) vi: u32, @location(3) r0: vec4<f32>, @location(4) r1: vec4<f32>, @location(5) r2: vec4<f32>, @location(7) edge: u32, @location(8) hidden: u32, @location(9) slot: u32) -> LOut {
     let s = edge_segs[vi / 6u];
-    return line_vertex(vi % 6u, edge_moved(r0, r1, r2, s.a), edge_moved(r0, r1, r2, s.b), edge, bitcast<u32>(1.3), edge_motion(slot, edge));
+    let a = edge_moved(r0, r1, r2, s.a);
+    let b = edge_moved(r0, r1, r2, s.b);
+    let m = edge_motion(slot, edge);
+    if (is_sided(s.flags)) {
+        let na = turned_by(m, normal_placed(r0.xyz, r1.xyz, r2.xyz, octahedral(s.flags & 4095u)));
+        let nb = turned_by(m, normal_placed(r0.xyz, r1.xyz, r2.xyz, octahedral((s.flags >> 12u) & 4095u)));
+        if (edge_behind((s.flags & 0x01000000u) != 0u, na, nb, placed_by(m, a), placed_by(m, b), edge)) { return no_line(); }
+    }
+    return line_vertex(vi % 6u, a, b, edge, bitcast<u32>(1.3), m);
 }
 
 /// The motion an instance's edges are drawn moved by: its own slot, else the one the palette entry
@@ -178,6 +196,9 @@ impl Arena {
         wanted: &[&Arc<SharedEdges>],
         need: u64,
     ) -> Option<(Arc<Arena>, u64)> {
+        if super::upload_refused() {
+            return None;
+        }
         let limit = Arena::limit(device);
         if need == 0 || need > limit {
             return None;
@@ -320,7 +341,7 @@ impl Edges {
         }
         let mut out = Edges { arena, entries, args: None, instances: None, segments: 0, args_at: 0, instances_at: 0, on_gpu: false };
         let (instances, args) = out.contents(parts);
-        out.args = Some(super::buffer_init(device, "sc_edge_args", &args, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST)?);
+        out.args = Some(super::buffer_init(device, "sc_edge_args", &args, Self::args_usage())?);
         if !instances.is_empty() {
             let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
             out.instances = Some((super::buffer_init(device, "sc_edge_instances", &instances, usage)?, instances.len() as u64));
@@ -375,9 +396,27 @@ impl Edges {
         self.on_gpu = true;
     }
 
-    /// Whether a GPU cull last filled its arguments and placements, rather than the CPU.
-    pub(super) fn culls_on_gpu(&self) -> bool {
-        self.on_gpu
+    fn args_usage() -> wgpu::BufferUsages {
+        let base = wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST;
+        if cfg!(test) { base | wgpu::BufferUsages::COPY_SRC } else { base }
+    }
+
+    /// Whether the edge-argument buffer is missing (for example after a refused allocation) and
+    /// needs another [`Self::write`] even when the shown placements did not change.
+    pub(super) fn args_missing(&self) -> bool {
+        self.args.is_none()
+    }
+
+    /// The buffer the edge draw arguments are drawn from (for tests).
+    #[cfg(test)]
+    pub(super) fn args(&self) -> Option<wgpu::Buffer> {
+        self.args.clone()
+    }
+
+    /// Drop the argument buffer to simulate a refused allocation (for tests).
+    #[cfg(test)]
+    pub(super) fn clear_args(&mut self) {
+        self.args = None;
     }
 
     /// The placements each entry drew (a GPU cull's, read back): the segments drawn.
@@ -388,18 +427,26 @@ impl Edges {
     /// Write the placements in view and each entry's arguments ([`Edges::contents`]): the CPU
     /// culled this frame, so the arguments and placements start their buffers again.
     pub(super) fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, parts: &[Part<'_>]) {
+        let was_on_gpu = self.on_gpu;
         self.args_at = 0;
         self.instances_at = 0;
         self.on_gpu = false;
         let (instances, args) = self.contents(parts);
-        if let Some(buffer) = &self.args {
+        if was_on_gpu || self.args.is_none() {
+            // Leaving a GPU cull (or retrying after a refused allocation): allocate a private
+            // argument buffer instead of clobbering `Indirect`'s shared buffer at offset 0.
+            self.args = crate::buffer_init(device, "sc_edge_args", &args, Self::args_usage()).ok();
+        } else if let Some(buffer) = &self.args {
             queue.write_buffer(buffer, 0, &args);
         }
         if instances.is_empty() {
+            if was_on_gpu {
+                self.instances = None;
+            }
             return;
         }
         let need = instances.len() as u64;
-        if self.instances.as_ref().is_none_or(|(_, size)| *size < need) {
+        if was_on_gpu || self.instances.as_ref().is_none_or(|(_, size)| *size < need) {
             let size = need.saturating_mul(3) / 2;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sc_edge_instances"),

@@ -19,7 +19,7 @@
 //! `MAX_CONVERSION_DEPTH` (was the literal 4). Otherwise only formatting and doc comments on every
 //! public item.
 
-use super::p21::{Exchange, Param};
+use super::p21::{Entity, Exchange, Param};
 
 /// Most `CONVERSION_BASED_UNIT` links followed from one unit (a unit defined from a unit defined
 /// from …); a deeper chain, or a cycle, reads as no unit.
@@ -93,6 +93,22 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
     factor(ex, id, 0)
 }
 
+/// The value and unit of the conversion factor `m` of a `CONVERSION_BASED_UNIT`: the parameters of
+/// its measure record (the record named `...MEASURE_WITH_UNIT` that holds both), whichever record a
+/// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
+/// order, so an inch can be written with an empty `LENGTH_MEASURE_WITH_UNIT()` before the
+/// `MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#mm)` that holds its size (#33773). A factor with no
+/// such record gives its first record's parameters, and so does every factor of a file read with
+/// [`Exchange::first_record_factors`].
+fn measure_params<'a>(ex: &Exchange, m: &'a Entity) -> &'a [Param] {
+    m.records
+        .iter()
+        .find(|r| {
+            !ex.first_record_factors && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2
+        })
+        .map_or_else(|| m.params(), |r| &r.params[..])
+}
+
 fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     if depth > MAX_CONVERSION_DEPTH {
         return None;
@@ -115,7 +131,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = m.params();
+        let mp = measure_params(ex, m);
         let v = mp.first()?.as_f64()?;
         let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
         let x = v * f;
@@ -131,7 +147,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
 /// plane angle factor sets that unit; a later one wins. Each `UNCERTAINTY_MEASURE_WITH_UNIT` that
 /// `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT` lists sets the uncertainty to its value times the factor
 /// of its unit (the context's length unit when that cannot be read), or clears it when the
-/// product is not finite and positive; the last one wins.
+/// product is not finite and positive. Resolved non-length units are skipped; the last applicable uncertainty wins.
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
     let Some(e) = ex.get(id) else { return c };
@@ -157,14 +173,18 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = m
+                let f = match m
                     .params()
                     .get(1)
                     .and_then(Param::as_ref_id)
                     .and_then(|x| unit_factor(ex, x))
-                    .map(|x| x.1);
-                c.uncertainty =
-                    Some(v * f.unwrap_or(c.units.len)).filter(|t| t.is_finite() && *t > 0.0);
+                {
+                    Some((UnitKind::Length, factor)) => factor,
+                    // Other dimensions cannot describe a distance tolerance.
+                    Some(_) => continue,
+                    None => c.units.len,
+                };
+                c.uncertainty = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
             }
         }
     }
@@ -385,6 +405,115 @@ mod tests {
         assert_eq!(unit_factor(&ex, 6), None);
     }
 
+    /// WR1 counts equal names in one SET, regardless of magnitude or unit.
+    /// The two instances have different dimensions and share no attributes
+    /// except the decoded name in the negative case.
+    #[test]
+    fn uncertainty_names_belong_to_one_context_in_each_ap242_edition() {
+        use crate::step::uncertainty::check;
+
+        for (edition, arc) in [(1, 1), (2, 3), (3, 4), (4, 7)] {
+            for (context, a, b) in [(100, 4, 5), (72, 81, 23)] {
+                let read = |second: &str, together: bool| {
+                    let measures = format!(
+                        "#{a}=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'size','linear');\
+                         #{b}=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'{second}','angular');"
+                    );
+                    let contexts = if together {
+                        format!(
+                            "#{context}=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','', (#{a},#{b}));"
+                        )
+                    } else {
+                        format!(
+                            "#{context}=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','',(#{a}));\
+                                 #200=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('b','',(#{b}));"
+                        )
+                    };
+                    let data = if context == 100 {
+                        format!("{MM}{measures}{contexts}")
+                    } else {
+                        format!("{contexts}{measures}{MM}")
+                    };
+                    let text = format!(
+                        "ISO-10303-21;HEADER;FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 {arc} 1 4 }}'));\
+                         ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;"
+                    );
+                    check(&p21::parse(&text).unwrap())
+                };
+                assert!(read("angle", true).is_empty());
+                assert!(read("Size", true).is_empty());
+                assert!(read("size", false).is_empty());
+                let expected = format!(
+                    "AP242 edition {edition} consistent_uncertainty WR1 failed: context #{context} gives measures #{a} and #{b} the same uncertainty name"
+                );
+                for bad in ["size", r"si\X2\007A\X0\e"] {
+                    let notes = read(bad, true);
+                    assert_eq!(notes.len(), 1);
+                    assert_eq!(notes[0].context, Some(context));
+                    assert_eq!(notes[0].detail, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncertainty_names_are_indeterminate_when_a_duplicate_id_can_hide_a_context() {
+        use crate::step::uncertainty::check;
+
+        let context = "#100=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','',(#4,#5));";
+        let other = "#100=REPRESENTATION_CONTEXT('a','');";
+        let read = |records: &str| {
+            let text = format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;{MM}\
+                 #4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'d','');\
+                 #5=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'d','');\
+                 {records}ENDSEC;END-ISO-10303-21;",
+                crate::step::protocol::Ap242Edition::Fourth.schema()
+            );
+            check(&p21::parse(&text).unwrap())
+        };
+        assert!(read(other).is_empty());
+        assert!(read(context)[0].detail.contains("failed: context #100"));
+        let hidden = read(&format!("{other}{context}"));
+        assert_eq!(hidden, read(&format!("{context}{other}")));
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].context, None);
+        assert!(
+            hidden[0]
+                .detail
+                .contains("indeterminate: duplicate entity id #100")
+        );
+    }
+
+    #[test]
+    fn uncertainty_names_need_resolved_records_and_a_known_edition() {
+        use crate::step::uncertainty::check;
+        let mut ex = parse(&format!(
+            "{MM}#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'d','');\
+             #5=(MEASURE_WITH_UNIT(LENGTH_MEASURE(2.E-5),#1)UNCERTAINTY_MEASURE_WITH_UNIT('d',''));\
+             #7=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.E-5),#1,$,'d');\
+             #8=(GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4,#5,#7,#9,#4))REPRESENTATION_CONTEXT('',''));"
+        ));
+        assert!(check(&ex)[0].detail.contains("not checked"));
+        ex.schemas = vec![crate::step::protocol::Ap242Edition::Fourth.schema()];
+        let notes = check(&ex);
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(
+            notes[0]
+                .detail
+                .contains("failed: context #8 gives measures #4 and #5")
+        );
+        for (note, id) in notes.iter().skip(1).zip(["#7", "#9", "#4"]) {
+            assert!(
+                note.detail.contains("indeterminate") && note.detail.contains(id),
+                "{note:?}"
+            );
+        }
+        ex.schemas
+            .push(crate::step::protocol::Ap242Edition::First.schema());
+        assert!(check(&ex)[0].detail.contains("not checked"));
+    }
+
     #[test]
     fn uncertainty_in_file_units() {
         let inch = format!(
@@ -429,6 +558,21 @@ mod tests {
     }
 
     #[test]
+    fn uncertainty_of_another_dimension_does_not_set_distance_tolerance() {
+        let data = format!(
+            "{MM}#20=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#1,'distance','');\
+             #21=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'angle','');\
+             #22=UNCERTAINTY_MEASURE_WITH_UNIT(SOLID_ANGLE_MEASURE(0.2),#3,'solid angle','');"
+        );
+        assert_eq!(
+            ctx(&data, "#1,#2,#3", "#20,#21,#22").uncertainty,
+            Some(1e-4)
+        );
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#22").uncertainty, None);
+        assert_eq!(ctx(&data, "#1,#2,#3", "#21,#20").uncertainty, Some(1e-4));
+    }
+
+    #[test]
     fn uncertainty_zero_negative_or_infinite_is_none() {
         for v in ["0.", "-1.E-04", "1.E300"] {
             // In exametres (1e21 mm): 0, negative, and 1e300 * 1e21 mm, which is infinite.
@@ -462,5 +606,19 @@ mod tests {
             "#20,#21,#99",
         );
         assert_eq!(c.uncertainty, Some(1e-4 * (1e-3 * 1000.0)));
+    }
+
+    #[test]
+    fn complex_inch_factor_is_read_from_its_measure_record() {
+        let c = ctx(
+            &format!(
+                "{MM}#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1));\
+                 #7=(CONVERSION_BASED_UNIT('INCH',#6)LENGTH_UNIT()NAMED_UNIT(#8));\
+                 #8=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);"
+            ),
+            "#7",
+            "",
+        );
+        assert_eq!(c.units.len, 25.4);
     }
 }
