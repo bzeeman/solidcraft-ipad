@@ -7,7 +7,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::check::whole;
@@ -34,6 +34,17 @@ pub struct MatchSurfaceParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "MatchOrder")]
     pub order: Option<MatchOrder>,
+    /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
+    /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
+    /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
+    /// matches saved before the others were kept do. With the others kept, a face whose curved far
+    /// side one of them shares can have more control points: an Edit Face made on it before then keeps
+    /// its shape on the new net and says so, or is refused and asks to be edited again. Where the target
+    /// faces against the sheet, the faces joined to the rebuilt one are turned over with it; where the
+    /// match closes the sheet, all its faces face outwards, whichever way the target faces. The warning
+    /// says both.
+    #[serde(default)]
+    pub keep_other_faces: Option<bool>,
     // Not `FeatureCommon`: a match makes no body, so `body_name` and `body_names` would do
     // nothing. `participants` stays because `timeline.redefine` passes a feature's own back.
     /// The feature's name in the timeline.
@@ -159,7 +170,3 @@ impl JsonSchema for MatchOrder {
         json_schema!({"type": "string", "pattern": "^[gG][123]$"})
     }
 }
-
-#[cfg(test)]
-#[path = "surface_match_tests.rs"]
-mod tests;

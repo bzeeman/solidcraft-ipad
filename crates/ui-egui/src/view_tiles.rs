@@ -32,6 +32,104 @@ pub(crate) const HEADER: f32 = 28.0;
 /// Corner radius of a card.
 const CARD_RADIUS: u8 = 8;
 
+/// A read-only model card. It owns its camera, gestures and GPU picture independently of
+/// all editable views, including views whose cameras are linked. The first frame uploads
+/// the geometry once. Orbit, pan and zoom only update the camera.
+pub(crate) struct SelectionPreview {
+    pub(crate) slot: u64,
+    window: solidcraft_views::WindowId,
+    design: u64,
+    revision: u64,
+    camera: solidcraft_viewport::Camera,
+    viewport: crate::viewport::ViewportState,
+    scene: solidcraft_viewport::Scene,
+    upload: crate::gpu::SceneSlot,
+}
+
+impl SelectionPreview {
+    pub(crate) fn new(app: &SolveApp, bodies: &[String]) -> Result<Box<Self>, String> {
+        let mut camera = app.cam;
+        camera.fov = 0.0;
+        let palette = crate::viewport::scene_palette(app.viewport_dark(), app.preferences.color_vision);
+        let mut scene = solidcraft_engine::view::selection_scene(&app.session, &mut camera, bodies, &palette).map_err(|e| e.to_string())?;
+        let geometry = solidcraft_viewport_gpu::capture::scene_geometry(&scene);
+        // Keep only the frame parameters after the model has been packed for upload.
+        scene.meshes = Vec::new();
+        scene.lines = Vec::new();
+        let mut viewport = crate::viewport::ViewportState::default();
+        viewport.card = true;
+        viewport.selection_preview_centre = Some(camera.target);
+        Ok(Box::new(Self {
+            slot: crate::viewport::next_picture_slot(),
+            window: app.view_windows.current_window(),
+            design: app.session.uid,
+            revision: app.session.model_revision(),
+            camera,
+            viewport,
+            scene,
+            upload: std::sync::Arc::new(std::sync::Mutex::new(Some(geometry))),
+        }))
+    }
+
+    fn draw(&mut self, app: &mut SolveApp, ui: &mut egui::Ui) {
+        let size = ui.available_width().min(ui.ctx().content_rect().height() * 0.55);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::click_and_drag());
+        if !rect.is_positive() || !rect.is_finite() {
+            return;
+        }
+        std::mem::swap(&mut self.viewport, &mut app.viewport);
+        app.viewport.rect = Some(rect);
+        crate::navigation::with_camera(app, &mut self.camera, |app| {
+            crate::navigation::handle(app, ui, rect, &response, crate::navigation::NavCaps { orbit: true, pick: false });
+        });
+        std::mem::swap(&mut self.viewport, &mut app.viewport);
+        let painter = ui.painter_at(rect);
+        let start = painter.add(egui::Shape::Noop);
+        let t = Tokens::get();
+        solidcraft_viewport_egui::paint_background(&painter, rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        if app.viewport.gpu.is_some() {
+            let pixels = rect.size() * ui.ctx().pixels_per_point();
+            let size = [pixels.x.round() as u32, pixels.y.round() as u32];
+            let frame = solidcraft_viewport_gpu::capture::frame_with_slot(&self.scene, &self.camera, size, self.slot, self.upload.clone(), None);
+            painter.add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::TileCallback(self.slot, frame)));
+        } else if let Some(note) = crate::modules::viewport_overlay::gpu_note(app) {
+            crate::ui_kit::present::viewport_overlay::note(&painter, rect, &note);
+        }
+        solidcraft_viewport_egui::clip_card(&painter, start, rect, CornerRadius::same(CARD_RADIUS));
+    }
+}
+
+pub(crate) fn show_selection_preview(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut preview) = app.docs.selection_preview.take() else { return };
+    if preview.window != app.view_windows.current_window() {
+        // A child host temporarily borrows just its own strip. Only the root can
+        // tell whether the window owning the card is still open.
+        if app.view_windows.is_child() || app.docs.views.views_of(preview.window).is_some() {
+            app.docs.selection_preview = Some(preview);
+        }
+        return;
+    }
+    if preview.design != app.session.uid || preview.revision != app.session.model_revision() {
+        return;
+    }
+    let (_, ground) = layout_bounds(app, ctx.content_rect());
+    let title = tr!(app, "cmd.tab.view.preview_selection");
+    let closed = crate::ui_kit::Window::new(egui::Id::unique("selection_preview"), "inspect", title)
+        .placed(egui::Align2::RIGHT_TOP, ground.right_top() + vec2(-MARGIN, MARGIN))
+        .show_body(ctx, |ui| preview.draw(app, ui));
+    if !closed {
+        app.docs.selection_preview = Some(preview);
+    }
+}
+
+/// A preview and a redrawn main view share GPU camera buffers. Submit both as tiles so
+/// the preview cannot overwrite the main camera before its draw runs. Keep the main
+/// picture in slot zero, including when opening or closing the preview.
+pub(crate) fn paint_slot(app: &mut SolveApp) -> Option<u64> {
+    let preview = app.docs.selection_preview.as_ref().is_some_and(|p| p.window == app.view_windows.current_window());
+    app.viewport.scene_slot().or(preview.then_some(0))
+}
+
 /// The window shows more than one view of the design.
 pub(crate) fn shown(app: &SolveApp) -> bool {
     app.docs.views.is_tiled()
@@ -140,6 +238,24 @@ fn lay_under(ctx: &egui::Context, layer: egui::LayerId, slots: &[egui::layers::S
     });
 }
 
+/// `area` cut back to where it holds none of `others`, each beside, above or below `own`: where the
+/// view framed in `own` may draw over its picture.
+fn up_to_others(area: Rect, own: Rect, others: impl IntoIterator<Item = Rect>) -> Rect {
+    let mut free = area;
+    for other in others {
+        if other.min.x >= own.max.x {
+            free.max.x = free.max.x.min(other.min.x);
+        } else if other.max.x <= own.min.x {
+            free.min.x = free.min.x.max(other.max.x);
+        } else if other.min.y >= own.max.y {
+            free.max.y = free.max.y.min(other.min.y);
+        } else if other.max.y <= own.min.y {
+            free.min.y = free.min.y.max(other.max.y);
+        }
+    }
+    free
+}
+
 fn layout_bounds(app: &SolveApp, area: Rect) -> (Rect, Rect) {
     // Below the ribbon and above the bottom strip: they float over the ground, but a card is never put under them.
     let ground = crate::shell::bottom_readout_rect(
@@ -201,6 +317,8 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
     let tiles = views.tiles().cloned().unwrap_or(Tiles::Leaf(views.active().id));
     let focus = app.docs.views.active().id;
     let headers = crate::view_windows::child_options(app).card_headers;
+    // Tile chrome (headers, the focused view's name) only tells views apart: with one view, none.
+    let several = crate::ui_kit::disambiguates(tiles.views().len());
     let render_ground = app.docs.views.active().kind == ViewKind::Render;
     let (free, _) = layout_bounds(app, area);
     let mut places: Vec<(u64, Rect)> = tiles.rects(to_tile(free), GUTTER).into_iter().map(|(id, r)| (id, from_tile(r))).collect();
@@ -220,11 +338,11 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Set aside under everything the cards draw: the ground's picture fills the whole area.
     let layer = ui.layer_id();
     if render_ground {
-        let [top, bottom] = crate::render_workspace::tile_background(app);
-        solidcraft_viewport_egui::paint_background(ui.painter(), area, top, bottom);
+        let (top, middle, bottom) = crate::render_workspace::tile_background(app);
+        solidcraft_viewport_egui::paint_background(ui.painter(), area, top, middle, bottom);
     } else if crate::view_window_drag::unanchored(app, ui.ctx(), focus) {
         let t = Tokens::get();
-        solidcraft_viewport_egui::paint_background(ui.painter(), area, t.viewport_top, t.viewport_bottom);
+        solidcraft_viewport_egui::paint_background(ui.painter(), area, t.viewport_top, t.viewport_middle, t.viewport_bottom);
     }
     let slots: Vec<_> = (0..BACKDROP_SLOTS).map(|_| ui.painter().add(egui::Shape::Noop)).collect();
     for (id, cell) in places {
@@ -250,6 +368,10 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.card = !is_ground;
         if is_ground {
             app.viewport.bleed = (!render_ground).then_some(area);
+            // A point short of them, in the gap: what the views drew is told apart by rectangles that don't touch
+            // (`model_annotations::draw`).
+            let others = cards.iter().map(|(_, body): &(u64, Rect)| Rect::from_min_max(body.min - vec2(0.0, HEADER), body.max).expand(1.0));
+            app.viewport.over_picture = (!cards.is_empty()).then(|| up_to_others(area, cell, others));
             app.viewport.window = Some(free);
             with_card_kind(app, id, |app| draw_canvas(app, &mut tile, kind));
             crate::documents::sync_linked_active(app);
@@ -281,13 +403,14 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.tile = None;
         app.viewport.card = false;
         app.viewport.window = None;
+        app.viewport.over_picture = None;
     }
     // Drawn over the views: the shadow and frame of each card, and the focused view's name.
     let clean = crate::view_windows::is_clean(app);
     let mut chosen = None;
     for (id, body) in cards.iter().filter(|_| !clean) {
         let card = Rect::from_min_max(body.min - vec2(0.0, HEADER), body.max);
-        if let Some(action) = card_chrome(app, ui, *id, card, headers) {
+        if let Some(action) = card_chrome(app, ui, *id, card, if several { headers } else { solidcraft_views::CardHeaders::Hidden }) {
             chosen = Some((*id, action));
         }
     }
@@ -298,7 +421,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     }
     if !clean {
-        if !crate::view_window_drag::unanchored(app, ui.ctx(), focus) {
+        if several && !crate::view_window_drag::unanchored(app, ui.ctx(), focus) {
             ground_chip(app, ui, focus, ground);
         }
         if visible.is_none() {
@@ -350,7 +473,23 @@ pub(crate) fn focus_pressed(app: &mut SolveApp) -> bool {
 }
 
 pub(crate) fn cancel_placement_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.docs.view_placement.take().is_some()
+    if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return false;
+    }
+    if app.docs.view_placement.take().is_some() {
+        return true;
+    }
+    if app.docs.selection_preview.as_ref().is_some_and(|p| p.window == app.view_windows.current_window())
+        && !egui::Popup::is_any_open(ctx)
+        && !crate::ui_kit::Menu::any_open(ctx)
+        && !ctx.text_edit_focused()
+        && app.dialog.is_none()
+        && app.escape_owner.is_none()
+    {
+        app.docs.selection_preview = None;
+        return true;
+    }
+    false
 }
 
 /// A candidate shared by pointer, keyboard and the explicit Place in layout controls.
@@ -471,12 +610,12 @@ fn zones_for_kind(views: &ViewSet, view: u64, kind: solidcraft_views::ViewKind, 
 }
 
 fn dock_label(views: &ViewSet, placement: Placement, shown: bool, blocked: bool) -> String {
-    use solidcraft_ui_text::{format, tr};
+    use solidcraft_ui_text::format;
     if blocked {
-        return tr("multi_window.drag_small").to_owned();
+        return tr!("multi_window.drag_small").to_owned();
     }
     let (target, key) = match placement {
-        Placement::Empty(_) => return tr("multi_window.drag_fill").to_owned(),
+        Placement::Empty(_) => return tr!("multi_window.drag_fill").to_owned(),
         Placement::Replace(target) => (target, if shown { "multi_window.drag_swap" } else { "multi_window.drag_replace" }),
         Placement::Split { target, edge } => (
             target,
@@ -542,7 +681,7 @@ pub(crate) fn placement_overlay(app: &mut SolveApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 let rect = Rect::from_min_size(ui.next_widget_position(), size);
                 let response =
-                    crate::ui_kit::button_at(ui, "view_placement_zone", rect, solidcraft_ui_text::tr(label), crate::ui_kit::Button::Normal);
+                    crate::ui_kit::button_at(ui, "view_placement_zone", rect, solidcraft_ui_text::tr_by_id(label), crate::ui_kit::Button::Normal);
                 if response.hovered() || response.has_focus() {
                     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("view_tile_preview")));
                     paint_preview(&painter, zone.rect);
@@ -644,37 +783,28 @@ fn empty_picker(app: &SolveApp, ui: &mut egui::Ui, ordinal: usize, cell: Rect) -
         let button = Rect::from_center_size(button.center(), button.size().min(vec2(160.0, 30.0)));
         let mut child = ui.new_child(UiBuilder::new().id_salt(("empty_cell_menu", ordinal)).max_rect(button));
         let mut chosen = None;
-        crate::ui_kit::Menu::button_with(
-            &mut child,
-            |ui, _| {
-                let rect = Rect::from_min_size(ui.next_widget_position(), button.size());
-                crate::ui_kit::button_at(ui, "empty_cell_open", rect, title, crate::ui_kit::Button::Normal)
-            },
-            |ui| {
-                for (angle, label) in angles {
-                    if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label(label), "").clicked() {
-                        chosen = Some(EmptyAction::Angle(angle));
-                        ui.close();
-                    }
-                }
-                if !open.is_empty() {
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                        for (id, name) in &open {
-                            if crate::ui_kit::menu::button(ui, name, "").clicked() {
-                                chosen = Some(EmptyAction::Open(*id));
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                ui.separator();
-                if crate::ui_kit::menu::button(ui, solidcraft_ui_text::tr_label("Close this cell"), "").clicked() {
-                    chosen = Some(EmptyAction::Close);
-                    ui.close();
-                }
-            },
-        );
+        let rect = Rect::from_min_size(child.next_widget_position(), button.size());
+        let response = crate::ui_kit::button_at(&mut child, "empty_cell_open", rect, title, crate::ui_kit::Button::Normal);
+        let mut items = angles
+            .iter()
+            .enumerate()
+            .map(|(index, (_, label))| crate::ui_kit::Item::action(&format!("angle:{index}"), solidcraft_ui_text::tr_label(label), ""))
+            .collect::<Vec<_>>();
+        if !open.is_empty() {
+            items.push(crate::ui_kit::Item::sep());
+            items.extend(open.iter().map(|(id, name)| crate::ui_kit::Item::action(&format!("open:{id}"), name, "")));
+        }
+        items.push(crate::ui_kit::Item::sep());
+        items.push(crate::ui_kit::Item::action("close", solidcraft_ui_text::tr_label("Close this cell"), "close"));
+        if let Some(item) = crate::ui_kit::Menu::button_items(&response, &items) {
+            chosen = if let Some(index) = item.id.strip_prefix("angle:").and_then(|value| value.parse::<usize>().ok()) {
+                angles.get(index).map(|(angle, _)| EmptyAction::Angle(*angle))
+            } else if let Some(id) = item.id.strip_prefix("open:").and_then(|value| value.parse().ok()) {
+                Some(EmptyAction::Open(id))
+            } else {
+                (item.id == "close").then_some(EmptyAction::Close)
+            };
+        }
         return chosen;
     };
     let left = room.center().x - width / 2.0;
@@ -805,7 +935,7 @@ fn sketch_header_name(app: &SolveApp, id: u64) -> Option<String> {
     let view = app.docs.views.get(id)?;
     view.editing.as_ref()?;
     let name = crate::sketch_view::name(app, id)?;
-    Some(solidcraft_ui_text::format("sketch_mode.view_name", &[("view", &view.name), ("sketch", &name)]))
+    Some(tr!("sketch_mode.view_name", view = &view.name, sketch = &name))
 }
 
 /// A card lifted off the focused view: its soft shadow, frame, and optional header.
@@ -831,21 +961,7 @@ fn card_chrome(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, cell: Rect, heade
         let top = Rect::from_min_size(cell.min, vec2(cell.width(), HEADER));
         let name = app.docs.views.get(id).map_or("", |view| view.name.as_str());
         let label = clear_of_panels(app, Rect::from_min_size(top.left_top() + vec2(10.0, 0.0), vec2(120.0, HEADER)));
-        if let Some(name) = sketch_header_name(app, id) {
-            painter.rect_filled(top, CornerRadius { nw: CARD_RADIUS, ne: CARD_RADIUS, sw: 0, se: 0 }, t.sketch_soft);
-            let mut title = Rect::from_min_max(pos2(label.left(), top.top()), pos2(button_rect(cell, 3.0).left(), top.bottom()));
-            if let Some((paper, state)) = crate::drawing_sheet_page::view_badge(app, id, ui.ctx()) {
-                let used = crate::app_bar::paint_view_chips(&painter, title, &[&paper, &state]);
-                title.max.x = (title.right() - used).max(title.left());
-            }
-            crate::app_bar::paint_sketch_header_owner(
-                &painter,
-                title,
-                &name,
-                app.tr("sketch_mode.editing"),
-                crate::sketch_view::owner_label(app, id).as_deref(),
-            );
-        } else if let Some((paper, state)) = crate::drawing_sheet_page::view_badge(app, id, ui.ctx()) {
+        if let Some((paper, state)) = crate::drawing_sheet_page::view_badge(app, id, ui.ctx()) {
             paint_card_header(&painter, top, CARD_RADIUS, "", label.left());
             let right = button_rect(cell, 3.0).left();
             let metadata = Rect::from_min_max(pos2(label.left(), top.top()), pos2(right.max(label.left()), top.bottom()));
@@ -865,13 +981,7 @@ fn card_chrome(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, cell: Rect, heade
             app.viewport.pending_tile_focus = Some(id);
         }
     }
-    let sketching = sketch_header_name(app, id).is_some();
-    painter.rect_stroke(
-        card.shrink(0.5),
-        radius,
-        Stroke::new(if sketching { 2.0 } else { 1.0 }, if sketching { t.sketch_accent } else { t.border }),
-        StrokeKind::Inside,
-    );
+    painter.rect_stroke(card.shrink(0.5), radius, Stroke::new(1.0, t.border), StrokeKind::Inside);
     if headers == solidcraft_views::CardHeaders::Hidden {
         return None;
     }
@@ -921,7 +1031,7 @@ fn card_chrome(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, cell: Rect, heade
     button(2.0, CardAction::Remove);
     let rect = button_rect(cell, 3.0);
     let response = ui.interact(rect, ui.scope_id().with(("card_view_menu", id)), Sense::click());
-    let tip = app.tr("view_menu.open");
+    let tip = tr!(app, "view_menu.open");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let open = response.clicked() || response.has_focus() && ui.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::F10));
     let response = response.backing_on_hover_text(tip);
@@ -935,31 +1045,12 @@ fn card_chrome(app: &mut SolveApp, ui: &mut egui::Ui, id: u64, cell: Rect, heade
     action
 }
 
-/// The focused view has no frame and no header: it is the ground the others lie on. Its name sits
-/// in a pill with the accent in the band above its frame, clear of the ribbon and the panels.
-pub(crate) fn single_sketch_chrome(app: &mut SolveApp, ui: &egui::Ui) {
-    if app.viewport.card
-        || (crate::sketch_view::active_sketch(app).is_none() && crate::sketch_view::active_sheet_sketch(app).is_none())
-        || app.docs.views.is_tiled()
-    {
-        return;
-    }
-    let (free, _) = layout_bounds(app, ui.max_rect());
-    let id = app.docs.views.active().id;
-    ground_chip(app, ui, id, frame_of(free));
-}
-
+/// The focused view's name in a pill in the band above its frame, clear of the ribbon and the panels.
 fn ground_chip(app: &mut SolveApp, ui: &egui::Ui, id: u64, ground: Rect) {
     let t = Tokens::get();
-    let sketch_name = sketch_header_name(app, id);
-    let name = sketch_name.as_deref().unwrap_or_else(|| app.docs.views.get(id).map_or("", |view| view.name.as_str()));
+    let name = app.docs.views.get(id).map_or("", |view| view.name.as_str());
     let painter = ui.painter();
     let galley = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(t.font_body), t.text);
-    let editing = painter.layout_no_wrap(app.tr("sketch_mode.editing").to_owned(), crate::ui_kit::type_face::semibold(t.font_small), t.text);
-    let owner = crate::sketch_view::owner_label(app, id);
-    let owner_width = owner
-        .as_ref()
-        .map_or(0.0, |owner| painter.layout_no_wrap(owner.clone(), crate::ui_kit::type_face::semibold(t.font_small), t.text).size().x + 22.0);
     let badges = crate::drawing_sheet_page::view_badge(app, id, ui.ctx());
     let badge_width = badges.as_ref().map_or(0.0, |(paper, state)| {
         [paper, state]
@@ -969,28 +1060,16 @@ fn ground_chip(app: &mut SolveApp, ui: &egui::Ui, id: u64, ground: Rect) {
             })
             .sum::<f32>()
     });
-    let size = vec2(
-        (galley.size().x + if sketch_name.is_some() { editing.size().x + 56.0 + owner_width } else { 34.0 } + badge_width)
-            .min((ground.width() - 2.0 * MARGIN).max(0.0)),
-        26.0,
-    );
+    let size = vec2((galley.size().x + 34.0 + badge_width).min((ground.width() - 2.0 * MARGIN).max(0.0)), 26.0);
     let at = pos2(ground.left() + MARGIN, ground.top() - HEADER + (HEADER - size.y) / 2.0);
     let chip = clear_of_panels(app, Rect::from_min_size(at, size));
-    if sketch_name.is_some() {
-        painter.rect_stroke(ground, CARD_RADIUS, Stroke::new(2.0, t.sketch_accent), StrokeKind::Inside);
-    }
     let painter = &painter.with_clip_rect(chip);
     let radius = CornerRadius::same(13);
     painter.add(egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: egui::Color32::from_black_alpha(60) }.as_shape(chip, radius));
-    painter.rect_filled(chip, radius, if sketch_name.is_some() { t.sketch_soft } else { t.panel_header });
+    painter.rect_filled(chip, radius, t.panel_header);
     painter.rect_stroke(chip, radius, Stroke::new(1.0, t.border), StrokeKind::Inside);
-    if sketch_name.is_some() {
-        let title = Rect::from_min_max(chip.min + vec2(8.0, 0.0), pos2((chip.right() - badge_width - 8.0).max(chip.left() + 8.0), chip.bottom()));
-        crate::app_bar::paint_sketch_header_owner(painter, title, name, app.tr("sketch_mode.editing"), owner.as_deref());
-    } else {
-        painter.circle_filled(chip.left_center() + vec2(13.0, 0.0), 3.5, t.accent);
-        painter.galley(chip.left_center() + vec2(24.0, -galley.size().y / 2.0), galley, t.text);
-    }
+    painter.circle_filled(chip.left_center() + vec2(13.0, 0.0), 3.5, t.accent);
+    painter.galley(chip.left_center() + vec2(24.0, -galley.size().y / 2.0), galley, t.text);
     if let Some((paper, state)) = badges {
         crate::app_bar::paint_view_chips(
             painter,
@@ -1009,10 +1088,10 @@ fn view_title_drag(app: &mut SolveApp, ui: &egui::Ui, id: u64, title: Rect) -> b
     crate::scenario::publish_rect(&format!("view:title:{id}"), title);
     let response = ui.interact(title, ui.scope_id().with(("view_title_drag", id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
     if let Some((_, state)) = crate::drawing_sheet_page::view_badge(app, id, ui.ctx())
-        && state == app.tr("sheet_views.fit")
+        && state == tr!(app, "sheet_views.fit")
     {
         let name = app.docs.views.get(id).map_or("", |view| view.name.as_str());
-        let label = solidcraft_ui_text::format("sheet_views.fitted", &[("name", name)]);
+        let label = tr!("sheet_views.fitted", name = name);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label.as_str()));
     }
     if response.drag_started_by(egui::PointerButton::Primary) {
@@ -1020,9 +1099,8 @@ fn view_title_drag(app: &mut SolveApp, ui: &egui::Ui, id: u64, title: Rect) -> b
         crate::view_window_drag::start_header(app, ui.ctx(), id, origin);
     }
     if let Some(name) = sketch_header_name(app, id) {
-        let name = crate::sketch_view::owner_label(app, id)
-            .map_or(name.clone(), |owner| solidcraft_ui_text::format("sketch_mode.view_name", &[("view", &name), ("sketch", &owner)]));
-        let name = solidcraft_ui_text::format("sketch_mode.announcement", &[("view", &name)]);
+        let name = crate::sketch_view::owner_label(app, id).map_or(name.clone(), |owner| tr!("sketch_mode.view_name", view = &name, sketch = &owner));
+        let name = tr!("sketch_mode.announcement", view = &name);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
     }
     response.clicked()
@@ -1105,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn model_and_sheet_sketch_ground_outlines_are_not_clipped_to_the_owner_pill() {
+    fn model_and_sheet_sketches_draw_no_frame_or_editing_pill_over_the_view() {
         for sheet in [false, true] {
             let mut app = SolveApp::new(Default::default(), Default::default());
             if sheet {
@@ -1118,28 +1196,29 @@ mod tests {
             }
             let owner = app.session.editing_view().expect("a hosted sketch has an owning tile");
             assert_eq!(app.docs.views.active().id, owner);
-            assert!(sketch_header_name(&app, owner).is_some(), "the actual editor supplies the owner pill");
+            assert!(sketch_header_name(&app, owner).is_some(), "the view hosts the sketch");
             let ground = Rect::from_min_size(pos2(80.0, 130.0), vec2(600.0, 360.0));
             let ctx = crate::fonts::test_context();
-            let output =
+            let mut output =
                 ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))), ..Default::default() }, |ui| {
                     ground_chip(&mut app, ui, owner, ground);
                 });
-            let outline = output
-                .shapes
-                .iter()
-                .find(|clipped| {
-                    matches!(&clipped.shape, egui::Shape::Rect(rect)
-                if rect.rect == ground && rect.stroke.width == 2.0 && rect.stroke.color == Tokens::get().sketch_accent
-                    && rect.stroke_kind == StrokeKind::Inside)
-                })
-                .expect("the editor paints the full ground's green 2px outline");
-            for corner in [ground.left_top(), ground.right_top(), ground.left_bottom(), ground.right_bottom()] {
-                assert!(
-                    outline.clip_rect.contains(corner),
-                    "{sheet:?}: the ground outline clip must contain every tile corner, not just the owner pill"
-                );
-            }
+            let t = Tokens::get();
+            // Overlay removed by owner decision: no green frame round the view while it sketches.
+            assert!(
+                !output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.stroke.color == t.sketch_accent)),
+                "{sheet:?}: no green sketch frame is drawn round the view"
+            );
+            // Overlay removed by owner decision: no "Editing" pill or green sketch-name box over the view.
+            assert!(
+                !output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == t.sketch_soft)),
+                "{sheet:?}: no green sketch box is drawn over the view"
+            );
+            assert!(
+                !output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Editing" || text.galley.text().contains(" · "))),
+                "{sheet:?}: no Editing state or sketch breadcrumb is drawn over the view"
+            );
+            output.textures_delta.clear();
         }
     }
 
@@ -1162,6 +1241,19 @@ mod tests {
         let actual = placed.rects(to_tile(area), GUTTER).into_iter().find(|(id, _)| *id == second).unwrap().1;
         assert_eq!(target.rect, from_tile(actual));
         assert!(target.displaced.is_none());
+    }
+
+    /// #41118: what the shown view draws over its picture stops at the views beside, above and below it,
+    /// and runs to the edge of the window where there is none.
+    #[test]
+    fn the_shown_view_draws_up_to_the_other_views() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let cell = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(480.0, 340.0));
+        let [a, b, c, d] = [cell(8.0, 60.0), cell(500.0, 60.0), cell(8.0, 412.0), cell(500.0, 412.0)];
+        assert_eq!(up_to_others(area, a, []), area);
+        assert_eq!(up_to_others(area, a, [b]), Rect::from_min_max(area.min, pos2(500.0, 800.0)));
+        assert_eq!(up_to_others(area, a, [b, c, d]), Rect::from_min_max(area.min, pos2(500.0, 412.0)));
+        assert_eq!(up_to_others(area, d, [a, b, c]), Rect::from_min_max(pos2(488.0, 400.0), area.max));
     }
 
     #[test]
@@ -1304,6 +1396,163 @@ mod tests {
     }
 
     #[test]
+    fn selection_preview_refreshes_a_deferred_model_before_reading_bodies() {
+        let mut s = solidcraft_engine::Session::default();
+        // Editing a sketch rolls the timeline back to it. Preview a body that still exists there.
+        s.execute("solid.box", &json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
+        let line = s.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.edit", &json!({"sketch":sketch})).unwrap();
+        s.execute("sketch.drag", &json!({"entity":format!("{line}.end"),"from":[40,0],"to":[45,3],"live":true})).unwrap();
+        assert!(s.model.is_stale());
+        s.execute("tab.view.preview_selection", &json!({"bodies":["Box"]})).unwrap();
+        assert!(!s.model.is_stale());
+    }
+
+    #[test]
+    fn selection_preview_keeps_its_projection_and_twist_centre_until_device_loss() {
+        use solidcraft_viewport::vec::Vec3Ops as _;
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        for (name, x) in [("A", 0), ("B", 80)] {
+            app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
+        }
+        app.run("select.set", json!({"items":[{"type":"body","name":"A"}]})).unwrap();
+        app.preferences.navigation.orbit_around_selection = true;
+        app.ui.auto_ortho_faces = true;
+        app.cam.pitch = 0.6;
+        app.cam.yaw = 0.4;
+        assert!(app.perspective_view());
+        app.run("tab.view.preview_selection", json!({"bodies":["B"]})).unwrap();
+        let mut card = app.docs.selection_preview.take().unwrap();
+        let centre = card.camera.target;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 300.0));
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        crate::navigation::with_camera(app, &mut card.camera, |app| {
+            assert_eq!(crate::viewport::drawn_camera(app).fov, 0.0);
+            assert!(crate::navigation::selection_pivot(app).unwrap().dist(centre) > 70.0);
+            crate::navigation::twist_turn(app, rect, 0.5, None);
+            assert!(app.cam.target.dist(centre) < 1e-8, "twist must keep B centred");
+        });
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        assert!(app.perspective_view() && app.ui.auto_ortho_faces);
+        assert!(card.upload.lock().unwrap().take().is_some());
+        app.docs.selection_preview = Some(card);
+        app.device_replaced();
+        assert!(app.docs.selection_preview.is_none());
+    }
+
+    /// The background and the model are cut to the corners of a card, and stay within what a
+    /// scrolled window shows of the picture.
+    #[test]
+    fn selection_preview_paints_nothing_in_the_corners_of_its_picture() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Box"})).unwrap();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.run("tab.view.preview_selection", json!({"bodies":["Box"]})).unwrap();
+        h.frames(3);
+        let check = |shapes: &[egui::epaint::ClippedShape], rect: Rect| {
+            // An empty text elsewhere in the window has no finite bounds, and egui refuses to compare them.
+            let painted = |s: &&egui::epaint::ClippedShape| Some(s.shape.visual_bounding_rect()).filter(|bounds| bounds.is_finite()) == Some(rect);
+            let picture: Vec<_> = shapes.iter().filter(painted).collect();
+            let background: Vec<Rect> = picture.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).map(|s| s.clip_rect).collect();
+            let covers = |at: Pos2| background.iter().any(|clip| clip.contains(at));
+            // One point in from both sides lies outside an arc of 8 points: 7 * sqrt(2) = 9.9 from its centre.
+            let inner = rect.shrink(1.0);
+            for corner in [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()] {
+                assert!(!covers(corner), "{corner:?}: the background is square");
+            }
+            assert!(covers(rect.center()) && covers(rect.left_center() + vec2(1.0, 0.0)), "the background fills the rest");
+            let models: Vec<_> = picture
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Callback(callback) => Some((s.clip_rect, solidcraft_viewport_egui::picture(&callback.callback).is_some())),
+                    _ => None,
+                })
+                .collect();
+            let [(model, square)] = models[..] else { panic!("one picture of the model: {models:?}") };
+            assert!(!square, "the model is drawn without the card's corners");
+            background.into_iter().chain([model]).reduce(Rect::union).unwrap()
+        };
+        let rect = h.app.docs.selection_preview.as_ref().unwrap().viewport.rect.unwrap();
+        assert_eq!(check(&h.shapes, rect), rect);
+
+        let mut card = h.app.docs.selection_preview.take().unwrap();
+        let shown = Rect::from_min_size(pos2(0.0, 40.0), vec2(600.0, 80.0));
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), ..Default::default() };
+        let mut output = crate::fonts::test_context().run_ui(input, |ui| {
+            ui.set_clip_rect(shown);
+            card.draw(&mut h.app, ui);
+        });
+        output.textures_delta.clear();
+        let rect = card.viewport.rect.unwrap();
+        assert!(rect.top() < shown.top() && rect.bottom() > shown.bottom(), "the window shows a part of the picture: {rect:?}");
+        assert_eq!(check(&output.shapes, rect), rect.intersect(shown), "nothing is painted past the window's edge");
+    }
+
+    #[test]
+    fn selection_preview_owns_its_camera_and_leaves_isolation_and_undo_intact() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.navigation.nav = "fusion".into();
+        for (name, x) in [("A", 0), ("B", 80)] {
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items":["A"],"visible":true,"isolate":true})).unwrap();
+        h.settle();
+        let cmd = "tab.view.preview_selection";
+        let camera = h.app.cam;
+        let visibility = h.app.session.visibility.clone();
+        let undo = h.app.session.undo.len();
+        let views = h.app.docs.views.views().len();
+        assert!(visibility.before_isolate.is_some() && !h.app.session.body_visible("B"));
+        assert_eq!(paint_slot(&mut h.app), None);
+        h.app.run(cmd, json!({"bodies":["B"]})).unwrap();
+        h.frames(5);
+        assert_eq!(paint_slot(&mut h.app), Some(0));
+        let card = h.app.docs.selection_preview.as_ref().unwrap();
+        let slot = card.slot;
+        assert_ne!(slot, 0);
+        let at = card.viewport.rect.unwrap().center();
+        let fit = card.camera;
+        assert!((fit.target.x - 85.0).abs() < 1e-6);
+        assert!(crate::documents::live_view_picture_slots(&mut h.app).contains(&slot));
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":120}));
+        h.settle();
+        let zoom = h.app.docs.selection_preview.as_ref().unwrap().camera;
+        assert_ne!(zoom.distance, fit.distance);
+        let drag = |h: &mut crate::scenario::Harness, shift| {
+            h.call("ui.drag", json!({"x0":at.x,"y0":at.y,"x1":at.x+60.0,"y1":at.y+20.0,"button":"middle","shift":shift,"steps":6}));
+            h.settle();
+            h.app.docs.selection_preview.as_ref().unwrap().camera
+        };
+        let pan = drag(&mut h, false);
+        assert_ne!(pan.target, zoom.target);
+        let orbit = drag(&mut h, true);
+        assert_ne!(orbit.back(), pan.back());
+        assert!(h.app.run(cmd, json!({"bodies":["missing"]})).is_err());
+        assert!(h.app.run(cmd, json!({"close":true,"bodies":["A"]})).is_err());
+        assert_eq!(h.app.docs.selection_preview.as_ref().unwrap().slot, slot);
+        h.call("ui.key", json!({"key":"Escape"}));
+        assert!(h.app.docs.selection_preview.is_none());
+        assert_eq!(paint_slot(&mut h.app), None);
+        assert!(!crate::documents::live_view_picture_slots(&mut h.app).contains(&slot));
+        assert_eq!(h.app.docs.views.views().len(), views);
+        assert_eq!(h.app.cam, camera);
+        assert_eq!(h.app.session.visibility, visibility);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
     fn tiled_navigation_controls_only_change_their_own_view() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -1348,8 +1597,8 @@ mod tests {
         h.app.home.open = false;
         h.app.ui.show_browser = false;
         h.app.ui.show_timeline = false;
-        h.app.preferences.navigator_style = crate::prefs::NavigatorStyle::Axes;
-        h.app.preferences.orbit_cursor_wrap = false;
+        h.app.preferences.navigation.navigator_style = crate::prefs::NavigatorStyle::Axes;
+        h.app.preferences.navigation.orbit_cursor_wrap = false;
         let ground = h.app.docs.views.active().id;
         assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
         h.frames(4);

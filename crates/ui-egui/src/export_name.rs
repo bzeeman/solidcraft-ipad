@@ -1,92 +1,28 @@
 //! The file name an export offers in the save dialog, from the Export file name preference: a
 //! template where `{design}` stands for the design's name, `{body}` for the exported body's,
+//! `{component}` for the explicitly exported component's name (else the usual export name),
 //! `{source}` for the name of the file it was imported from, and `{project}`, `{part_number}`, `{revision}` and the other Design Properties for their values.
 //! An empty template uses the export's default name; `{body}` chooses the body explicitly.
+//! The Send to Slicer file name preference names the file a slicer is sent the same way ([`sent`]).
+
+use std::collections::BTreeSet;
 
 use solidcraft_engine::doc::metadata::{Owner, keys};
-use solidcraft_engine::doc::{FeatureKind, Metadata};
+use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING};
+use solidcraft_engine::export_name::{BODY, COMPONENT, DESIGN, Names, SOURCE, stem};
 
-/// Placeholder name for the design's name.
-const DESIGN: &str = "design";
-/// Placeholder name for the exported body's name.
-const BODY: &str = "body";
-/// Placeholder name for the name, without extension, of the file the export was imported from.
-const SOURCE: &str = "source";
-
-/// Longest name offered, in characters.
-const MAX_CHARS: usize = 200;
-/// Longest name offered, in UTF-8 bytes: common file systems (ext4, APFS, NTFS's UTF-16 aside)
-/// allow 255 bytes for a file name, and this leaves room for the extension an export adds.
-const MAX_BYTES: usize = 240;
-
-/// Windows device names: a file named after one, with any extension (`CON.step`), can't be made.
-const WINDOWS_DEVICES: &[&str] = &[
-    "AUX", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "CON", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-    "LPT8", "LPT9", "NUL", "PRN",
-];
-
-/// What the placeholders of a template stand for in one export.
-pub(crate) struct Names<'a> {
-    pub design: &'a str,
-    /// The exported body (the first one when an export holds several; `None` when the design has
-    /// no body, and `{body}` then reads as the design's name).
-    pub body: Option<&'a str>,
-    /// The name, without extension, of the file the exported body was imported from (else the
-    /// design's first import); `None` when nothing was imported, and `{source}` then reads as the
-    /// design's name.
-    pub source: Option<&'a str>,
-    /// The design's properties (File › Design Properties); one that is not set reads as empty.
-    pub metadata: &'a Metadata,
-}
-
-impl Names<'_> {
-    /// The value of placeholder `name`, or `None` when it is no placeholder.
-    fn value(&self, name: &str) -> Option<&str> {
-        match name {
-            DESIGN => Some(self.design),
-            BODY => Some(self.body.unwrap_or(self.design)),
-            SOURCE => Some(self.source.unwrap_or(self.design)),
-            _ => keys(Owner::Design).find(|k| k.name == name).map(|k| self.metadata.text(k.name).unwrap_or_default()),
-        }
-    }
-}
-
-/// The file name, without extension, offered for an export. `legacy` is the name offered with an
-/// empty template, or when the template leaves nothing usable as a file name.
-pub(crate) fn stem(template: &str, names: &Names, legacy: &str) -> String {
-    if template.trim().is_empty() {
-        return legacy.to_string();
-    }
-    let named = fill(template, names);
-    let mut safe = String::new();
-    for c in named.chars().map(|c| if forbidden(c) { '_' } else { c }).take(MAX_CHARS) {
-        if safe.len() + c.len_utf8() > MAX_BYTES {
-            break;
-        }
-        safe.push(c);
-    }
-    // Windows drops trailing dots and spaces; leading ones hide the file or read as a mistake.
-    let safe = safe.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    if safe.chars().all(|c| c == '_') {
-        legacy.to_string()
-    } else if is_windows_device(safe) {
-        format!("_{safe}")
-    } else {
-        safe.to_string()
-    }
-}
-
-/// Whether Windows reserves `name` for a device: its part before the first dot, without trailing
-/// spaces, is one of [`WINDOWS_DEVICES`] in any case (`con`, `NUL.tar`, `Com1 .x`).
-fn is_windows_device(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or_default().trim_end();
-    WINDOWS_DEVICES.iter().any(|device| device.eq_ignore_ascii_case(base))
-}
-
-/// The default for an export of `bodies`: use the design name when the selection holds
+/// The default for an export of `bodies`: when they are exactly the bodies of one browser
+/// group, its name (#26224). Otherwise use the design name when the selection holds
 /// the entire design (including a single-body part). A subset of a multi-body design keeps
 /// the first exported body's name. The `{body}` template restores that earlier choice.
 pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> String {
+    if let Some(name) = group_of(&app.session.doc.browser_groups, bodies) {
+        return stem(
+            "{body}",
+            &Names { design: "", body: Some(name), component: None, source: None, metadata: &app.session.doc.metadata },
+            "Untitled",
+        );
+    }
     let all = crate::open_meshing::session_world(&app.session);
     if !bodies.is_empty() && all.bodies.len() == bodies.len() && all.bodies.iter().all(|body| bodies.contains(&body.name)) {
         return safe_design_name(app);
@@ -94,10 +30,35 @@ pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> St
     bodies.first().cloned().unwrap_or_else(|| safe_design_name(app))
 }
 
+/// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
+/// outermost one when a group holds nothing but another.
+fn group_of<'a>(groups: &'a [BrowserGroup], bodies: &[String]) -> Option<&'a str> {
+    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let depth = |group: &BrowserGroup| {
+        let parent = |g: &BrowserGroup| g.parent.and_then(|id| groups.iter().find(|p| p.id == id));
+        std::iter::successors(parent(group), |g| parent(g)).take(MAX_GROUP_NESTING).count()
+    };
+    let held = |group: &'a BrowserGroup| {
+        let mut keys = BTreeSet::new();
+        let mut open = vec![(group, 0)];
+        while let Some((g, level)) = open.pop() {
+            keys.extend(g.item_keys());
+            if level < MAX_GROUP_NESTING {
+                open.extend(groups.iter().filter(|c| c.parent == Some(g.id)).map(|c| (c, level + 1)));
+            }
+        }
+        keys
+    };
+    groups.iter().filter(|g| g.folder == "bodies" && held(g) == wanted).min_by_key(|g| depth(g)).map(|g| g.name.as_str())
+}
+
 /// Sanitize the design name before using it as a filename fallback. Explicit templates
 /// already go through `stem` and retain their existing behaviour.
 fn safe_design_name(app: &crate::SolveApp) -> String {
-    let names = Names { design: &app.session.doc.name, body: None, source: None, metadata: &app.session.doc.metadata };
+    let names = Names { design: &app.session.doc.name, body: None, component: None, source: None, metadata: &app.session.doc.metadata };
     stem("{design}", &names, "Untitled")
 }
 
@@ -105,10 +66,18 @@ fn safe_design_name(app: &crate::SolveApp) -> String {
 /// the Export file name preference. Every place that asks where to export a design or its bodies
 /// takes its name from here; `legacy` is the export's suggested name with no template.
 pub(crate) fn offered(app: &crate::SolveApp, body: Option<&str>, legacy: &str) -> String {
+    offered_for_component(app, body, None, legacy)
+}
+
+/// The existing filename template may explicitly request a component's name.
+pub(crate) fn offered_for_component(app: &crate::SolveApp, body: Option<&str>, component: Option<u64>, legacy: &str) -> String {
     let template = &app.preferences.export_name;
+    let component = component.filter(|id| *id != 0).and_then(|id| app.session.doc.components.iter().find(|c| c.id == id));
+    let component = component.map_or(legacy, |c| c.name.as_str());
     // Only a template that asks for it evaluates the model to find the body's import.
     let source = if template.contains("{source}") { imported_file(&app.session, body) } else { None };
-    let names = Names { design: &app.session.doc.name, body, source: source.as_deref(), metadata: &app.session.doc.metadata };
+    let names =
+        Names { design: &app.session.doc.name, body, component: Some(component), source: source.as_deref(), metadata: &app.session.doc.metadata };
     stem(template, &names, legacy)
 }
 
@@ -139,38 +108,30 @@ fn file_stem(file: &str) -> &str {
     }
 }
 
-/// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
-/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
-fn fill(template: &str, names: &Names) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        let Some((name, tail)) = after.split_once('}') else {
-            out.push('{');
-            rest = after;
-            continue;
-        };
-        match names.value(name) {
-            Some(value) => out.push_str(value),
-            None => {
-                out.push('{');
-                out.push_str(name);
-                out.push('}');
-            }
-        }
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
+/// The name, without extension, of the file Send to Slicer writes for a send whose first body is
+/// `body`, from the Send to Slicer file name preference. `None` when the preference is empty or
+/// leaves nothing usable as a file name: the file then keeps the name `file.send_to_slicer` gives
+/// it (the design's name followed by a code).
+pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> {
+    let template = &app.preferences.slicer_file_name;
+    // As for exports: only a template that asks for it evaluates the model to find the body's import.
+    let source = if template.contains("{source}") { imported_file(&app.session, body) } else { None };
+    let names = Names { design: &app.session.doc.name, body, component: None, source: source.as_deref(), metadata: &app.session.doc.metadata };
+    let name = stem(template, &names, "");
+    (!name.is_empty()).then_some(name)
 }
 
 /// Every placeholder with what it stands for, one per line, for the setting's help.
 pub(crate) fn placeholder_list() -> String {
-    let own = [(DESIGN, "prefs.export_name.design"), (BODY, "prefs.export_name.body"), (SOURCE, "prefs.export_name.source")];
+    let own = [
+        (DESIGN, "prefs.export_name.design"),
+        (BODY, "prefs.export_name.body"),
+        (COMPONENT, "prefs.export_name.component"),
+        (SOURCE, "prefs.export_name.source"),
+    ];
     own.into_iter()
         .chain(keys(Owner::Design).map(|k| (k.name, k.label)))
-        .map(|(name, label)| format!("{{{name}}}  {}", solidcraft_ui_text::tr(label)))
+        .map(|(name, label)| format!("{{{name}}}  {}", solidcraft_ui_text::tr_by_id(label)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -180,22 +141,19 @@ pub(crate) fn first_body(app: &crate::SolveApp) -> Option<String> {
     crate::open_meshing::session_world(&app.session).bodies.first().map(|b| b.name.clone())
 }
 
-/// A character no common file system takes in a file name.
-fn forbidden(c: char) -> bool {
-    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use solidcraft_engine::doc::Metadata;
+    use solidcraft_engine::export_name::{MAX_BYTES, MAX_CHARS, fill};
 
     fn metadata(values: serde_json::Value) -> Metadata {
         serde_json::from_value(values).unwrap()
     }
 
     fn name(template: &str, design: &str, body: Option<&str>, legacy: &str) -> String {
-        stem(template, &Names { design, body, source: None, metadata: &Metadata::default() }, legacy)
+        stem(template, &Names { design, body, component: None, source: None, metadata: &Metadata::default() }, legacy)
     }
 
     #[test]
@@ -205,6 +163,25 @@ mod tests {
         assert_eq!(default_for_bodies(&h.app, &[]), "Bracket_Rev_2_");
         h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "body_name": "Base"})).unwrap();
         assert_eq!(default_for_bodies(&h.app, &["Base".into()]), "Bracket_Rev_2_");
+    }
+
+    #[test]
+    fn exactly_a_body_group_is_offered_under_the_groups_name() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x, operation) in [("Base", 0, "new_body"), ("Lid", 10, "new_body"), ("Pin", 20, "new_body")] {
+            let params = json!({"length": 2, "width": 3, "height": 4, "corner": [x, 0, 0], "operation": operation, "body_name": name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        h.app.session.doc_mut().name = "Bracket".into();
+        let bodies = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let group = h.app.run("browser.group", json!({"folder": "bodies", "items": ["Base", "Lid"], "name": "box/lid"})).unwrap();
+        assert!(group["group"].is_u64());
+        let offered = |h: &crate::scenario::Harness, names: &[&str]| default_for_bodies(&h.app, &bodies(names));
+        assert_eq!(offered(&h, &["Lid", "Base"]), "box_lid", "the group, safe as a file name");
+        assert_eq!(offered(&h, &["Base"]), "Base", "part of the group");
+        assert_eq!(offered(&h, &["Base", "Lid", "Pin"]), "Bracket", "more than the group");
+        h.app.run("browser.group", json!({"folder": "bodies", "items": ["Pin"], "name": "container"})).unwrap();
+        assert_eq!(offered(&h, &["Pin"]), "container");
     }
 
     #[test]
@@ -254,15 +231,32 @@ mod tests {
     }
 
     #[test]
+    fn component_placeholder_uses_the_component_and_keeps_other_names() {
+        let names =
+            Names { design: "Assembly", body: Some("PartBody"), component: Some("Bracket/Rev"), source: None, metadata: &Metadata::default() };
+        assert_eq!(stem("", &names, "PartBody"), "PartBody");
+        assert_eq!(stem("{component}-{body}-{design}", &names, "PartBody"), "Bracket_Rev-PartBody-Assembly");
+        assert_eq!(stem("{body}", &names, "PartBody"), "PartBody");
+    }
+
+    #[test]
     fn design_properties_are_placeholders_and_an_unset_one_is_empty() {
         let m = metadata(json!({"project": "Rover", "part_number": "RV-102", "revision": "C", "author": "Sam",
             "organization": "Acme", "description": "Motor mount", "license": "CC-BY-4.0"}));
-        let names = Names { design: "Bracket", body: Some("Base"), source: None, metadata: &m };
+        let names = Names { design: "Bracket", body: Some("Base"), component: None, source: None, metadata: &m };
         let all = "{project} {part_number} {revision} {author} {organization} {description} {license}";
         assert_eq!(stem(all, &names, "x"), "Rover RV-102 C Sam Acme Motor mount CC-BY-4.0");
         assert_eq!(stem("{part_number}_rev{revision}", &names, "x"), "RV-102_revC");
 
-        let names = Names { design: "Bracket", body: None, source: None, metadata: &metadata(json!({"revision": 3})) };
+        // The material and finish of a design that is one part (#20114) are placeholders too; a
+        // template that named them before kept the braces as typed, and now fills them in.
+        let m = metadata(json!({"material": "5052-H32, 0.090 in", "finish": "Powder coat, RAL 9005, matt"}));
+        let names = Names { design: "Bracket", body: None, component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design} {material} {finish}", &names, "x"), "Bracket 5052-H32, 0.090 in Powder coat, RAL 9005, matt");
+        let bare = Names { design: "Bracket", body: None, component: None, source: None, metadata: &metadata(json!({})) };
+        assert_eq!(stem("{design}-{material}", &bare, "x"), "Bracket-", "unset: empty, as every property");
+
+        let names = Names { design: "Bracket", body: None, component: None, source: None, metadata: &metadata(json!({"revision": 3})) };
         assert_eq!(stem("{design}_rev{revision}", &names, "x"), "Bracket_rev", "unset, or not text, reads as empty");
         assert_eq!(stem("{part_number}", &names, "Old"), "Old", "nothing is left");
     }
@@ -270,8 +264,28 @@ mod tests {
     #[test]
     fn a_value_with_braces_is_not_filled_in_again() {
         let m = metadata(json!({"revision": "C"}));
-        let names = Names { design: "{body}", body: Some("{revision}"), source: None, metadata: &m };
+        let names = Names { design: "{body}", body: Some("{revision}"), component: None, source: None, metadata: &m };
         assert_eq!(stem("{design}-{body}-{revision}", &names, "x"), "{body}-{revision}-C");
+    }
+
+    #[test]
+    fn a_stray_brace_does_not_swallow_the_placeholders_after_it() {
+        // #32035: `{design]` (mistyped) once took everything up to the next `}` as one unknown name.
+        let m = metadata(json!({"revision": "C"}));
+        let names = Names { design: "Stand", body: Some("Base"), component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design] {revision}", &names, "x"), "{design] C");
+        assert_eq!(stem("{{design}", &names, "x"), "{Stand");
+        assert_eq!(stem("{body} {nosuch} {", &names, "x"), "Base {nosuch} {");
+    }
+
+    #[test]
+    fn a_long_run_of_open_braces_is_read_in_one_pass() {
+        // A template of 200 000 `{` and one `}` once scanned to that `}` again for every `{`.
+        let names = Names { design: "Stand", body: None, component: None, source: None, metadata: &Metadata::default() };
+        let template = format!("{}{}", "{".repeat(200_000), "}");
+        assert_eq!(fill(&template, |name| names.value(name)), template, "kept as typed: the last open brace closes an empty, unknown name");
+        let template = format!("{}design}}", "{".repeat(200_000));
+        assert_eq!(fill(&template, |name| names.value(name)), format!("{}Stand", "{".repeat(199_999)));
     }
 
     #[test]
@@ -311,6 +325,10 @@ mod tests {
             assert_eq!(name("{design}", fine, None, "x"), fine, "only the exact device names");
         }
         assert_eq!(name("", "CON", None, "CON"), "CON", "an empty template keeps the old name as it was");
+        // The `_` in front does not take a long name over the byte limit: 240 bytes before it.
+        let long = name(&format!("CON.{}", "🔧".repeat(59)), "Bracket", None, "x");
+        assert_eq!(long, format!("_CON.{}", "🔧".repeat(58)), "{} bytes", long.len());
+        assert!(long.len() <= MAX_BYTES);
     }
 
     #[test]
@@ -324,6 +342,7 @@ mod tests {
             [
                 "{design}",
                 "{body}",
+                "{component}",
                 "{source}",
                 "{project}",
                 "{part_number}",
@@ -331,6 +350,8 @@ mod tests {
                 "{author}",
                 "{organization}",
                 "{description}",
+                "{material}",
+                "{finish}",
                 "{license}"
             ]
         );

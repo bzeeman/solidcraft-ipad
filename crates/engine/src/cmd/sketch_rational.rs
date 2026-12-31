@@ -1,7 +1,7 @@
 //! Sketch intervals of weighted splines that have no exact Bézier or conic representation.
 
-use solidcore_record::{Vec2, brep::Curve};
 use solidcraft_geom::bspline::{HPoint, segment};
+use solidcraft_kernel::api::record::{Vec2, brep::Curve};
 use solidcraft_sketch::{CurveKind, Nurbs, Sketch};
 
 use crate::Result;
@@ -12,6 +12,13 @@ pub(super) fn record(sk: &Sketch, ci: usize) -> Option<Curve> {
     let CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: Some(nurbs), .. } = &sk.curves.get(ci)?.kind else { return None };
     let points = pts.iter().map(|p| sk.point(*p)).collect::<Option<Vec<_>>>()?;
     nurbs.rational_record(&points, *degree)
+}
+
+/// [`record`] where it lies in space: the curve on the sketch's `plane`.
+pub(super) fn record_in_space(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Curve> {
+    let Curve::RationalSpline { knots, homogeneous } = record(sk, ci)? else { return None };
+    let placed = |[x, y, _, w]: [f64; 4]| cad_geom::sketch::plane_to_world_weighted(plane, Vec2::new(x / w, y / w), w);
+    Some(Curve::RationalSpline { knots, homogeneous: homogeneous.into_iter().map(placed).collect() })
 }
 
 /// Keep the actual boundary parameter, including one very near an interior knot.
@@ -32,7 +39,7 @@ fn interval(curve: &Curve, [a, b]: [f64; 2], cmd: &str) -> Result<(Vec<Vec2>, u8
     } else {
         let tail = subcurve(curve, a, 1.0, cmd)?;
         let head = subcurve(curve, 0.0, b - 1.0, cmd)?;
-        solidcraft_kernel::services::curve::join_curves(&tail, &head, 1e-7).map_err(|e| bad(cmd, e.to_string()))?
+        solidcraft_kernel::curves::join_curves(&tail, &head, 1e-7).map_err(|e| bad(cmd, e.to_string()))?
     };
     let Curve::RationalSpline { knots, homogeneous } = piece else { return Err(bad(cmd, "expected a rational sketch spline interval")) };
     let degree =
