@@ -29,6 +29,10 @@ pub struct PrintFaceResult {
     /// The persistent name of the face now marked. Absent when the print face was cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<String>,
+    /// Whether a save keeps the body's print face in the design's file. False when a face was
+    /// marked and print faces are not kept (#11512): the design keeps it for this session only.
+    /// True after a clear.
+    pub saved_with_design: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -82,6 +86,27 @@ pub struct PrintFacesResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// How an STL or 3MF export with `side_by_side` laid its parts out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SideBySide {
+    /// How many parts of the file were laid out: bodies, and for a 3MF with `objects: component` its
+    /// objects. A body that could not be meshed (`skipped`) is not in the file.
+    pub parts: usize,
+    /// How far they reach along X together, in mm.
+    pub width: f64,
+    /// How far they reach along Y together, in mm.
+    pub depth: f64,
+    /// Parts that could not be laid out and are in the file where they lie, outside `width` and
+    /// `depth`; `warnings` names each.
+    #[serde(default, skip_serializing_if = "is_none_left")]
+    pub left: usize,
+}
+
+/// (by reference, as serde calls it)
+fn is_none_left(left: &usize) -> bool {
+    *left == 0
 }
 
 #[cfg(test)]

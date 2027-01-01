@@ -2,11 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use crate::{IoError, PatImportOptions, PatUnits, read_pat};
-use solidcore_record::profile::line_family::LineFamily;
-use solidcore_record::{Loop2, Region2, Vec2};
+use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::profile::Mark;
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
+use solidcraft_kernel::hatch::Mark;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
 const UNIT: &str = "*UNIT,Original unit probe\n90,1,-2,0.5,4,2,-1,0\n\n";
@@ -195,19 +195,22 @@ fn invalid_utf8_and_bare_carriage_returns_report_physical_lines() {
     line_error("*A,embedded\tcontrol\n0,0,0,0,1\n\n", 1);
 }
 
+/// The end of the input ends the last pattern, with or without a newline or a blank line (#43913).
 #[test]
-fn a_real_blank_line_after_the_final_family_is_required() {
-    for text in ["*A\n0,0,0,0,1\n\n", "*A\n0,0,0,0,1\n \t\n", "*A\n0,0,0,0,1\n \t", "*A\n0,0,0,0,1\n\n; after blank"] {
-        assert_eq!(read(text).len(), 1);
+fn the_last_family_may_end_the_input() {
+    for text in [
+        "*A\n0,0,0,0,1",
+        "*A\n0,0,0,0,1\n",
+        "*A\n0,0,0,0,1\n\n",
+        "*A\n0,0,0,0,1\n \t",
+        "*A\n0,0,0,0,1\n; only a comment\n",
+        "*A\n0,0,0,0,1 ; a comment at the end",
+    ] {
+        assert_eq!(read(text), read("*A\n0,0,0,0,1\n\n"), "{text:?}");
         assert_eq!(read(&text.replace('\n', "\r\n")).len(), 1);
     }
-    for text in ["*A\n0,0,0,0,1", "*A\n0,0,0,0,1\n", "*A\r\n0,0,0,0,1\r\n"] {
-        line_error(text, 3);
-    }
-    line_error("*A\n0,0,0,0,1\n; only a comment\n", 4);
-    line_error("*A\n0,0,0,0,1\n\n90,0,0,0,2\n", 5);
-    line_error("*A\n0,0,0,0,1\n\n*B\n0,0,0,0,2\n", 6);
-    assert_eq!(read("*A\n0,0,0,0,1\n; comment\n\n").len(), 1);
+    assert_eq!(read("*A\n0,0,0,0,1\n\n90,0,0,0,2\n")[0].families.len(), 2);
+    assert_eq!(read("*A\n0,0,0,0,1\n\n*B\n0,0,0,0,2\n").len(), 2);
 }
 
 #[test]

@@ -14,11 +14,14 @@
 //! A look that is not opaque is alpha blended (#5296). Glass a render setup gives a body is
 //! written with glTF's transmission, IOR and volume extensions, and dispersion and a thin film
 //! where it has them; Glass that scatters light inside it is refused, as glTF has no place for
-//! it. Image textures are refused by the engine, which knows the render setups that bind them.
+//! it. A look's glow is written as glTF's emissive factor. Image textures are refused by the
+//! engine, which knows the render setups that bind them.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
+use solidcraft_doc::emissive::Emissive;
 use solidcraft_doc::render_optics::{OpticalBoundary, OpticalMaterial};
 use solidcraft_doc::{Document, Mat, ModelState};
 use solidcraft_geom::Mesh;
@@ -47,7 +50,7 @@ const FLOAT: u32 = 5126;
 const UNSIGNED_INT: u32 = 5125;
 
 /// A glTF material: a look's name, sRGB colour, metallic, roughness, index of refraction and
-/// opacity (`alpha`, 1 for an opaque look), or the Glass a render setup gives a body.
+/// opacity (`alpha`, 1 for an opaque look), or the Glass a render setup gives a body, and its glow.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlbMaterial {
     pub name: String,
@@ -57,6 +60,7 @@ pub(crate) struct GlbMaterial {
     pub ior: f64,
     pub alpha: f64,
     pub glass: Option<GlbGlass>,
+    pub emissive: Option<Emissive>,
 }
 
 /// Glass as glTF's transmission extensions write it. `tint` is the linear colour light keeps
@@ -78,7 +82,16 @@ impl GlbMaterial {
     fn of_look(look: &solidcraft_doc::appearance::Look) -> GlbMaterial {
         let (metallic, roughness, ior) =
             look.pbr.map_or((PLAIN_METALLIC, PLAIN_ROUGHNESS, DEFAULT_IOR), |p| (p.metallic(), p.roughness(), p.dielectric_ior()));
-        GlbMaterial { name: look.name.clone(), color: look.color, metallic, roughness, ior, alpha: unit(look.opacity), glass: None }
+        GlbMaterial {
+            name: look.name.clone(),
+            color: look.color,
+            metallic,
+            roughness,
+            ior,
+            alpha: unit(look.opacity),
+            glass: None,
+            emissive: look.emissive,
+        }
     }
 
     /// The glass of `optics` on a body named `name` whose mesh is `mesh`. Subsurface scattering
@@ -95,12 +108,12 @@ impl GlbMaterial {
         let glass = if thin {
             // A thin sheet has no volume in glTF: the light its thickness absorbs tints it.
             let t = if optics.thickness_mm.is_finite() { optics.thickness_mm.max(0.0) } else { 0.0 };
-            GlbGlass { tint: absorb.map(|a| (-a * t).exp()), thickness: 0.0, attenuation: None, dispersion: None, film: None }
+            GlbGlass { tint: absorb.map(|a| (-a * t).det_exp()), thickness: 0.0, attenuation: None, dispersion: None, film: None }
         } else {
             // Beer-Lambert: light keeps exp(-a d) of each channel over d millimetres, so over
             // 1 / (strongest a) it keeps exp(-a / strongest), and glTF's distance is in metres.
             let strongest = absorb.iter().copied().fold(0.0, f64::max);
-            let attenuation = (strongest > 0.0).then(|| (absorb.map(|a| (-a / strongest).exp()), 0.001 / strongest));
+            let attenuation = (strongest > 0.0).then(|| (absorb.map(|a| (-a / strongest).det_exp()), 0.001 / strongest));
             let dispersion = model.and_then(|m| m.dispersion).map(|d| 20.0 / d.abbe_number).filter(|d| d.is_finite() && *d >= 0.0);
             GlbGlass { tint: [1.0; 3], thickness: thickness(mesh), attenuation, dispersion, film: None }
         };
@@ -113,11 +126,12 @@ impl GlbMaterial {
             ior: optics.ior,
             alpha: 1.0,
             glass: Some(GlbGlass { film, ..glass }),
+            emissive: None,
         })
     }
 
     /// The glTF material: linear base colour, metallic and roughness, alpha blending when the
-    /// look is not opaque, and the extensions IOR and glass need.
+    /// look is not opaque, its glow, and the extensions IOR, glass and a glow above 1 need.
     fn json(&self) -> Value {
         let [r, g, b] = match &self.glass {
             Some(glass) => glass.tint.map(unit),
@@ -137,6 +151,15 @@ impl GlbMaterial {
         let mut extensions = serde_json::Map::new();
         if self.writes_ior() {
             extensions.insert("KHR_materials_ior".into(), json!({"ior": self.ior}));
+        }
+        if let Some(glow) = self.emissive {
+            // glTF's factor ends at 1: a stronger glow has the full colour, and its strength in the
+            // extension.
+            let strength = glow.strength();
+            m["emissiveFactor"] = json!(glow.color().map(|c| unit(solidcraft_color::srgb::decode8(c) * strength.min(1.0))));
+            if strength > 1.0 {
+                extensions.insert("KHR_materials_emissive_strength".into(), json!({"emissiveStrength": strength}));
+            }
         }
         if let Some(glass) = &self.glass {
             extensions.insert("KHR_materials_transmission".into(), json!({"transmissionFactor": 1.0}));
@@ -233,11 +256,13 @@ impl Tree {
         };
         let id = *path.last()?;
         let o = doc.occurrences.iter().find(|o| o.id == id && o.parent == component)?;
-        if !solidcraft_doc::is_placement(&o.transform) {
+        // Inside a flexible subassembly: where this copy's joints have it.
+        let local = doc.posed_local(path, o);
+        if !solidcraft_doc::is_placement(&local) {
             return None;
         }
-        let m = solidcraft_doc::mat_mul(&above, &o.transform);
-        self.nodes.push(GlbNode { name: o.name.clone(), parent, matrix: o.transform });
+        let m = solidcraft_doc::mat_mul(&above, &local);
+        self.nodes.push(GlbNode { name: o.name.clone(), parent, matrix: local });
         let found = (self.nodes.len() - 1, m);
         self.by_path.insert(path.to_vec(), found);
         Some(found)
@@ -255,19 +280,57 @@ fn moved(mut mesh: Mesh, m: &Mat) -> Mesh {
     mesh
 }
 
-/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, and
-/// the Glass a render setup gives bodies, by world name.
+/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, the
+/// Glass a render setup gives bodies, by world name, and whether every point says which face it is
+/// on.
 #[derive(Clone, Debug)]
 pub struct GlbOptions {
     pub quality: MeshQuality,
     pub hierarchy: bool,
     pub glass: BTreeMap<String, OpticalMaterial>,
+    pub face_ids: bool,
 }
 
 impl GlbOptions {
-    /// Options with no Glass.
+    /// Options with no Glass and no face numbers.
     pub fn new(quality: MeshQuality, hierarchy: bool) -> GlbOptions {
-        GlbOptions { quality, hierarchy, glass: BTreeMap::new() }
+        GlbOptions { quality, hierarchy, glass: BTreeMap::new(), face_ids: false }
+    }
+}
+
+/// One body's planned GLB placement and which unique mesh job produces its geometry.
+struct PlannedBody<'a> {
+    body: &'a solidcraft_doc::ModelBody,
+    name: String,
+    parent: Option<usize>,
+    job: usize,
+}
+
+/// One unique tessellation job for GLB export (shared by every placement of a reused definition).
+enum MeshJob<'a> {
+    /// A component definition's body, optionally moved by its component-frame offset.
+    Source { body: &'a solidcraft_kernel::Body, offset: Option<Mat> },
+    /// A placed body moved back into its occurrence's component frame.
+    Moved { body: &'a solidcraft_kernel::Body, inv: Mat },
+    /// A body exported directly in world coordinates.
+    World { body: &'a solidcraft_kernel::Body },
+}
+
+fn run_mesh_job(
+    job: &MeshJob<'_>,
+    quality: MeshQuality,
+    mut mesh_at: impl FnMut(&solidcraft_kernel::Body, MeshQuality) -> Result<Mesh>,
+) -> Result<Mesh> {
+    match job {
+        MeshJob::Source { body, offset } => {
+            let mesh = mesh_at(body, quality)?;
+            Ok(match offset {
+                Some(offset) => moved(mesh, offset),
+                None => mesh,
+            })
+        }
+        MeshJob::Moved { body, inv } => Ok(moved(mesh_at(body, quality)?, inv)),
+        MeshJob::World { body } => mesh_at(body, quality),
     }
 }
 
@@ -281,10 +344,19 @@ impl GlbOptions {
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
-    export_glb_with_mesh(doc, model, world, bodies, name, opts, display_mesh_at)
+    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
+        if jobs.len() <= 1 {
+            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+        }
+        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
+            .collect()
+    })
 }
 
 /// The export path with a mesher supplied, so tests can count and reorder tessellations.
+#[cfg(test)]
 fn export_glb_with_mesh(
     doc: &Document,
     model: &ModelState,
@@ -293,6 +365,18 @@ fn export_glb_with_mesh(
     name: &str,
     opts: &GlbOptions,
     mut mesh_at: impl FnMut(&solidcraft_kernel::Body, MeshQuality) -> Result<Mesh>,
+) -> Result<Vec<u8>> {
+    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| jobs.iter().map(|job| run_mesh_job(job, quality, &mut mesh_at)).collect())
+}
+
+fn export_glb_with(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    opts: &GlbOptions,
+    mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "export_glb");
     let sel = selected(world, bodies)?;
@@ -309,20 +393,13 @@ fn export_glb_with_mesh(
             definitions.entry((component, source.definition_name())).and_modify(|id| *id = None).or_insert(Some(id));
         }
     }
-    // Reuse the first output body's mesh; the cache itself keeps no extra mesh allocation.
+    // Plan unique mesh jobs first so reused component definitions tessellate once and independent
+    // bodies can tessellate in parallel without losing deterministic node/material ordering.
     let mut canonical: BTreeMap<usize, usize> = BTreeMap::new();
     let mut tree = Tree::default();
-    let mut materials: Vec<GlbMaterial> = Vec::new();
-    // Two materials are one when glTF writes them the same.
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut add = |m: GlbMaterial| {
-        *index.entry(m.json().to_string()).or_insert_with(|| {
-            materials.push(m);
-            materials.len() - 1
-        })
-    };
-    let mut out: Vec<GlbBody> = Vec::with_capacity(sel.len());
-    let mut total = 0;
+    let mut jobs: Vec<MeshJob<'_>> = Vec::with_capacity(sel.len());
+    let mut uses: Vec<usize> = Vec::with_capacity(sel.len());
+    let mut planned: Vec<PlannedBody<'_>> = Vec::with_capacity(sel.len());
     for b in sel {
         // Under its occurrence, in the component's frame, named as the component names it; a body
         // not placed through an occurrence stays in the world under its world name.
@@ -330,7 +407,7 @@ fn export_glb_with_mesh(
             .get(&b.name)
             .and_then(|(_, _, path)| tree.node(doc, path))
             .and_then(|(node, m)| solidcraft_doc::mat_inverse(&m).map(|inv| (node, inv)));
-        let (body_name, mesh, parent, source_id) = match placed {
+        let (body_name, parent, job) = match placed {
             Some((node, inv)) => {
                 let source = frames
                     .get(&b.name)
@@ -342,23 +419,64 @@ fn export_glb_with_mesh(
                             && source.definition_name() == b.definition_name()
                             && doc.model_body_offset(source).is_none_or(solidcraft_doc::is_placement)
                     });
-                let mesh = match source {
-                    Some((id, source)) => match canonical.get(&id).and_then(|&first| out.get(first)) {
-                        Some(first) => first.mesh.clone(),
+                let job = match source {
+                    Some((id, source)) => match canonical.get(&id).copied() {
+                        Some(existing) => existing,
                         None => {
-                            let mesh = mesh_at(&source.body, opts.quality)?;
-                            match doc.model_body_offset(source) {
-                                Some(offset) => moved(mesh, offset),
-                                None => mesh,
-                            }
+                            let idx = jobs.len();
+                            jobs.push(MeshJob::Source { body: &source.body, offset: doc.model_body_offset(source).copied() });
+                            uses.push(0);
+                            canonical.insert(id, idx);
+                            idx
                         }
                     },
-                    None => moved(mesh_at(&b.body, opts.quality)?, &inv),
+                    None => {
+                        let idx = jobs.len();
+                        jobs.push(MeshJob::Moved { body: &b.body, inv });
+                        uses.push(0);
+                        idx
+                    }
                 };
-                (b.definition_name().to_string(), mesh, Some(node), source.map(|(id, _)| id))
+                (b.definition_name().to_string(), Some(node), job)
             }
-            None => (b.name.clone(), mesh_at(&b.body, opts.quality)?, None, None),
+            None => {
+                let idx = jobs.len();
+                jobs.push(MeshJob::World { body: &b.body });
+                uses.push(0);
+                (b.name.clone(), None, idx)
+            }
         };
+        if let Some(count) = uses.get_mut(job) {
+            *count += 1;
+        }
+        planned.push(PlannedBody { body: b, name: body_name, parent, job });
+    }
+    let mut meshes: Vec<Option<Mesh>> = mesh_jobs(&jobs, opts.quality)?.into_iter().map(Some).collect();
+    let mut materials: Vec<GlbMaterial> = Vec::new();
+    // Two materials are one when glTF writes them the same.
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut add = |m: GlbMaterial| {
+        *index.entry(m.json().to_string()).or_insert_with(|| {
+            materials.push(m);
+            materials.len() - 1
+        })
+    };
+    let mut out: Vec<GlbBody> = Vec::with_capacity(planned.len());
+    let mut total = 0;
+    for plan in planned {
+        let b = plan.body;
+        let mesh = match uses.get_mut(plan.job) {
+            Some(rem) if *rem > 1 => {
+                *rem -= 1;
+                meshes.get(plan.job).and_then(Option::as_ref).cloned()
+            }
+            Some(rem) => {
+                *rem = 0;
+                meshes.get_mut(plan.job).and_then(Option::take)
+            }
+            None => None,
+        }
+        .ok_or_else(|| IoError::Invalid(format!("{}: missing exported mesh", b.name)))?;
         let mut faces = BTreeMap::new();
         let material = match opts.glass.get(&b.name) {
             Some(optics) => {
@@ -384,6 +502,7 @@ fn export_glb_with_mesh(
                             ior: DEFAULT_IOR,
                             alpha,
                             glass: None,
+                            emissive: None,
                         }
                     }
                 };
@@ -395,32 +514,29 @@ fn export_glb_with_mesh(
                 material
             }
         };
-        let body = GlbBody { name: body_name, mesh, material, faces, parent };
-        // Refused as soon as the meshes kept so far are too large, not after meshing them all.
+        let body = GlbBody { name: plan.name, mesh, material, faces, parent: plan.parent };
         total = add_to_budget(total, &body)?;
-        let body_index = out.len();
         out.push(body);
-        if let Some(id) = source_id {
-            canonical.entry(id).or_insert(body_index);
-        }
     }
-    glb(name, &tree.nodes, &out, &materials)
+    write_glb(name, &tree.nodes, &out, &materials, opts.face_ids)
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals
-/// (left out when the mesh has none, or one is not a direction), and its triangles grouped by
-/// material.
+/// (left out when the mesh has none, or one is not a direction), its triangles grouped by
+/// material, and each point's face when the file says it.
 struct Arrays {
     positions: Vec<[f32; 3]>,
     min: [f32; 3],
     max: [f32; 3],
     normals: Option<Vec<[f32; 3]>>,
     groups: BTreeMap<usize, Vec<[u32; 3]>>,
+    face_ids: Option<Vec<f32>>,
 }
 
 /// `b`'s mesh as [`Arrays`], refused when a point is not finite, a triangle uses a point the mesh
-/// does not have, or a material index is not one of the `materials`.
-fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
+/// does not have, or a material index is not one of the `materials`. With `face_ids` each point is
+/// on one face: a point two faces share is written once for each.
+fn arrays(b: &GlbBody, materials: usize, face_ids: bool) -> Result<Arrays> {
     let m = &b.mesh;
     let count = u32::try_from(m.positions.len()).ok().filter(|n| *n < u32::MAX).ok_or_else(|| too_large(&b.name))?;
     let mut positions = Vec::new();
@@ -437,7 +553,7 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
         }
         positions.push(v);
     }
-    let normals = (m.normals.len() == m.positions.len())
+    let mut normals = (m.normals.len() == m.positions.len())
         .then(|| {
             m.normals
                 .iter()
@@ -453,6 +569,7 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
         |i: usize| -> Result<usize> { if i < materials { Ok(i) } else { Err(IoError::Invalid(format!("{}: material {i} does not exist", b.name))) } };
     let base = check(b.material)?;
     let mut groups: BTreeMap<usize, Vec<[u32; 3]>> = BTreeMap::new();
+    let mut points = face_ids.then(|| FacePoints { faces: vec![None; m.positions.len()], ..FacePoints::default() });
     for (i, t) in m.triangles.iter().enumerate() {
         if t.iter().any(|v| *v >= count) {
             return Err(IoError::Invalid(format!("{}: triangle {i} uses a point the mesh does not have", b.name)));
@@ -466,9 +583,70 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
             Some(&f) => check(f)?,
             None => base,
         };
-        groups.entry(material).or_default().push(*t);
+        let t = match &mut points {
+            None => *t,
+            Some(points) => {
+                let face = face.filter(|f| *f < MAX_FACE_IDS).ok_or_else(|| {
+                    IoError::Invalid(format!("{}: triangle {i} has no face number a GLB file can hold; export it without `face_ids`", b.name))
+                })?;
+                let [p, q, r] = t.map(|v| points.on_face(v, face));
+                p.zip(q).zip(r).map(|((p, q), r)| [p, q, r]).ok_or_else(|| too_large(&b.name))?
+            }
+        };
+        groups.entry(material).or_default().push(t);
     }
-    Ok(Arrays { positions, min, max, normals, groups })
+    let face_ids = points.map(|points| {
+        let copied = |v: &[[f32; 3]]| -> Vec<[f32; 3]> { points.copied.iter().filter_map(|p| v.get(*p as usize).copied()).collect() };
+        let more = copied(&positions);
+        positions.extend(more);
+        if let Some(n) = &mut normals {
+            let more = copied(n);
+            n.extend(more);
+        }
+        // A point no triangle uses is on no face; it is not drawn, so its number is never read.
+        points.faces.iter().map(|f| f.unwrap_or(0) as f32).collect()
+    });
+    Ok(Arrays { positions, min, max, normals, groups, face_ids })
+}
+
+/// The vertex attribute that holds a point's B-rep face: 0-based, in the body's own face order, as
+/// `ft:face` is in a tagged 3MF (#30354). glTF asks that a name of one's own starts with an
+/// underscore.
+const FACE_ID: &str = "_FACE_ID";
+/// The most faces whose numbers a 32-bit float all holds exactly. glTF takes no 32-bit integers
+/// in a vertex attribute, so the numbers are written as floats.
+const MAX_FACE_IDS: u32 = 1 << 24;
+
+/// The points of a mesh whose every point is on one face. A display mesh has points of its own for
+/// each face; an imported mesh may share them, and such a point is written once more for each
+/// further face, after the mesh's own.
+#[derive(Default)]
+struct FacePoints {
+    /// The face of each point, the copies' too; `None` while no triangle uses it.
+    faces: Vec<Option<u32>>,
+    /// The point each copy is of.
+    copied: Vec<u32>,
+    /// The copy of a point on a face.
+    copies: std::collections::HashMap<(u32, u32), u32>,
+}
+
+impl FacePoints {
+    /// The point to write for point `v` in a triangle on `face`. `None` when there is no such
+    /// point, or no number is left for a copy.
+    fn on_face(&mut self, v: u32, face: u32) -> Option<u32> {
+        let on = self.faces.get_mut(v as usize)?;
+        if *on.get_or_insert(face) == face {
+            return Some(v);
+        }
+        if let Some(copy) = self.copies.get(&(v, face)) {
+            return Some(*copy);
+        }
+        let copy = u32::try_from(self.faces.len()).ok().filter(|n| *n < u32::MAX)?;
+        self.faces.push(Some(face));
+        self.copied.push(v);
+        self.copies.insert((v, face), copy);
+        Some(copy)
+    }
 }
 
 impl Arrays {
@@ -484,7 +662,7 @@ impl Arrays {
             (None, None) => true,
             _ => false,
         };
-        normals && self.groups == other.groups && close(&self.positions, &other.positions, 1e-6, 2e-6)
+        normals && self.groups == other.groups && self.face_ids == other.face_ids && close(&self.positions, &other.positions, 1e-6, 2e-6)
     }
 }
 
@@ -565,8 +743,9 @@ impl Chunk {
 }
 
 /// The GLB of `bodies` with `materials` under the occurrence nodes `tree`, its scene named `name`.
-/// The root is node 0, the occurrences follow in order, then the bodies.
-pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
+/// The root is node 0, the occurrences follow in order, then the bodies. With `face_ids` every
+/// point has its face's number as [`FACE_ID`].
+fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial], face_ids: bool) -> Result<Vec<u8>> {
     check_budget(bodies)?;
     let mut chunk = Chunk::default();
     // Each node's children by the node they sit in: 0 the root, 1 + i occurrence i.
@@ -594,7 +773,7 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
     // other occurrences) points its node at that mesh instead of writing it again.
     let mut written: std::collections::HashMap<u64, Vec<(&str, Arrays, usize)>> = std::collections::HashMap::new();
     for b in bodies {
-        let a = arrays(b, materials.len())?;
+        let a = arrays(b, materials.len(), face_ids)?;
         if a.groups.is_empty() {
             continue;
         }
@@ -616,6 +795,13 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
             }
             None => None,
         };
+        let faces = match &a.face_ids {
+            Some(f) => {
+                let view = chunk.view(f.iter().map(|x| x.to_le_bytes()), ARRAY_BUFFER)?;
+                Some(chunk.accessor(json!({"bufferView": view, "componentType": FLOAT, "count": f.len(), "type": "SCALAR"})))
+            }
+            None => None,
+        };
         let mut primitives = Vec::new();
         for (material, tris) in &a.groups {
             let view = chunk.view(tris.iter().flatten().map(|i| i.to_le_bytes()), ELEMENT_ARRAY_BUFFER)?;
@@ -624,6 +810,9 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
             let mut attributes = json!({"POSITION": position});
             if let Some(n) = normal {
                 attributes["NORMAL"] = json!(n);
+            }
+            if let Some(f) = faces {
+                attributes[FACE_ID] = json!(f);
             }
             primitives.push(json!({"attributes": attributes, "indices": indices, "material": material}));
         }
@@ -697,6 +886,12 @@ fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
         out.extend(std::iter::repeat_n(0u8, pad(bin.len())));
     }
     Ok(out)
+}
+
+/// [`write_glb`] without face numbers.
+#[cfg(test)]
+fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
+    write_glb(name, tree, bodies, materials, false)
 }
 
 #[cfg(test)]
