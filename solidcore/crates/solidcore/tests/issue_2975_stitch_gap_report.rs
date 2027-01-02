@@ -679,8 +679,11 @@ fn split_by_arc(
 /// stored net rounds its control points by a few ulps of the arc's size (about 3,
 /// so under 1e-15 each), so the stored arcs' gap is within 1e-14 of `gap`; the
 /// bound must hold it and stay within 1e-12 of it.
-fn check_arc_split(make: impl Fn(&Kernel, f64) -> solidcore::curve::curve::Curve, kind: &str) {
-    let gap = 1e-6;
+fn check_arc_split(
+    make: impl Fn(&Kernel, f64) -> solidcore::curve::curve::Curve,
+    kind: &str,
+    gap: f64,
+) {
     let (gaps, b, witness) = split_by_arc(make, gap);
     assert!(
         (witness - gap).abs() <= 1e-14,
@@ -695,21 +698,21 @@ fn check_arc_split(make: impl Fn(&Kernel, f64) -> solidcore::curve::curve::Curve
 fn faces_split_by_a_hyperbola_report_its_gap() {
     use solidcore::curve::hyperbola::Hyperbola;
     use solidcore::geom::extent1d::Extent1d;
-    check_arc_split(
-        |_, dx| {
-            Hyperbola::new(
-                solidcore::math::Point3::new(dx, 0.0, 0.0),
-                Vec3::X,
-                Vec3::Y,
-                Extent1d::from_min_max(-1.0, 1.0),
-                2.0,
-                1.0,
-                3,
-            )
-            .into()
-        },
-        "SmHyperbola_TYPE",
-    );
+    let hyperbola = |_: &Kernel, dx| {
+        Hyperbola::new(
+            solidcore::math::Point3::new(dx, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Extent1d::from_min_max(-1.0, 1.0),
+            2.0,
+            1.0,
+            3,
+        )
+        .into()
+    };
+    for gap in [1e-6, 2e-6] {
+        check_arc_split(hyperbola, "SmHyperbola_TYPE", gap);
+    }
 }
 
 #[test]
@@ -729,6 +732,7 @@ fn faces_split_by_a_parabola_report_its_gap() {
             .into()
         },
         "SmParabola_TYPE",
+        1e-6,
     );
 }
 
@@ -752,6 +756,7 @@ fn faces_split_by_an_ellipse_report_its_gap() {
             .into()
         },
         "SmEllipse_TYPE",
+        1e-6,
     );
 }
 
@@ -799,20 +804,36 @@ fn a_planar_conic_disc_in_a_holed_face_reports_its_gap() {
 /// `stitch_tol`. The edges carry the zone `edge_zone`, the faces 0.002 and the vertices 0.006.
 /// Returns the body and the number of edges the stitch sewed.
 fn lifted_sheets(k: &mut Kernel, gap: f64, stitch_tol: f64, edge_zone: f64) -> (Brep, usize) {
-    lifted_sheets_beside(k, gap, stitch_tol, edge_zone, None)
+    lifted_sheets_beside(k, gap, stitch_tol, edge_zone, None, Sewing::Construction)
 }
 
-/// [`lifted_sheets`] with a third, separate unit square whose low corner is `beside`.
+/// The kernel stitch a test sews with.
+#[derive(Clone, Copy, Debug)]
+enum Sewing {
+    /// `stitch_faces`.
+    Construction,
+    /// `stitch_faces_at_requested_tolerance`: the stitch tolerance is a hard limit.
+    Requested,
+    /// `stitch_faces_joining_first`, the two sheets named as the pair to join first.
+    JoiningFirst,
+}
+
+/// [`lifted_sheets`] with a third, separate unit square whose low corner is `beside`, sewn by
+/// `sewing`.
 fn lifted_sheets_beside(
     k: &mut Kernel,
     gap: f64,
     stitch_tol: f64,
     edge_zone: f64,
     beside: Option<(f64, f64)>,
+    sewing: Sewing,
 ) -> (Brep, usize) {
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap, VertexFaceGap};
-    use solidcore::topology::brep::p4::stitch_faces;
+    use solidcore::heal::stitch::parted::{face_pair, JoinFirst};
+    use solidcore::topology::brep::p4::{
+        stitch_faces, stitch_faces_at_requested_tolerance, stitch_faces_joining_first,
+    };
 
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
     add_square(k, &mut b, 0.0, 0.0);
@@ -862,8 +883,18 @@ fn lifted_sheets_beside(
         data.vertex_edge_gap = VertexEdgeGap::default();
         data.vertex_face_gap = VertexFaceGap::default();
     }
-    let sewed = stitch_faces(k, &mut b, stitch_tol, None, false)
-        .map_or(0, |outcome| outcome.stitched_edges);
+    let stitched = match sewing {
+        Sewing::Construction => stitch_faces(k, &mut b, stitch_tol, None, false),
+        Sewing::Requested => stitch_faces_at_requested_tolerance(k, &mut b, stitch_tol, false),
+        Sewing::JoiningFirst => {
+            let first = JoinFirst {
+                faces: face_pair(b.face_list()[0], b.face_list()[1]),
+                at: (shared_start + shared_end) * 0.5 + Vec3::new(0.0, 0.0, gap),
+            };
+            stitch_faces_joining_first(k, &mut b, stitch_tol, true, &[first])
+        }
+    };
+    let sewed = stitched.map_or(0, |outcome| outcome.stitched_edges);
     b.refresh_cached_topology();
     // the third face comes after the stitch, so nothing sews it
     if let Some((x, y)) = beside {
@@ -916,6 +947,43 @@ fn a_stitch_sews_a_gap_within_its_tolerance_and_leaves_a_larger_one() {
     assert!(!report.is_valid());
 }
 
+/// The faces keep their natural sides as UV trims, which stay on the plane under the lifted
+/// curves. Each bare stitch leaves the sewn edge covering both trims, by their proved
+/// distance over the whole edge.
+#[test]
+fn a_bare_stitch_covers_the_trims_of_the_edge_it_sews() {
+    use solidcore::topology::edgeuse::p3::raised_trim_bound;
+
+    let mut k = Kernel::default();
+    let gap = 0.008;
+    for sewing in [
+        Sewing::Construction,
+        Sewing::Requested,
+        Sewing::JoiningFirst,
+    ] {
+        let (b, sewed) = lifted_sheets_beside(&mut k, gap, 0.01, 0.005, None, sewing);
+        assert_eq!(sewed, 1, "{sewing:?}");
+        let mut trims = 0;
+        for (eu, data) in b.edgeuses().iter() {
+            let edge = b.edge(data.edge.unwrap()).unwrap();
+            let (Some(trim), 4) = (data.uv_trim_curve.as_ref(), edge.edgeuses.len()) else {
+                continue;
+            };
+            let bound = raised_trim_bound(&k, &b, eu, trim, edge.tolerance, false)
+                .unwrap()
+                .expect("a line trim on a plane is bounded");
+            assert!((bound - gap).abs() < 1e-9, "{sewing:?}: {bound:e}");
+            assert!(
+                bound <= edge.tolerance,
+                "{sewing:?}: {bound:e} against {:e}",
+                edge.tolerance
+            );
+            trims += 1;
+        }
+        assert_eq!(trims, 2, "{sewing:?}");
+    }
+}
+
 /// A gap inside the sum of the incident local zones (here the 0.02 edge zone) is sewn without
 /// growing any zone. The rule for every body still refuses it (a vertex gap past half the vertex
 /// tolerance); the stitch's scope takes it where nothing else lies in the vertex's ball; and the
@@ -959,8 +1027,14 @@ fn the_edge_tube_proof_finds_a_face_inside_the_tube_and_clears_one_far_away() {
 
     let mut k = Kernel::default();
     for (distance, reaches) in [(0.5, false), (0.01, true)] {
-        let (mut b, sewed) =
-            lifted_sheets_beside(&mut k, 0.004, 1e-4, 0.02, Some((1.0, 1.0 + distance)));
+        let (mut b, sewed) = lifted_sheets_beside(
+            &mut k,
+            0.004,
+            1e-4,
+            0.02,
+            Some((1.0, 1.0 + distance)),
+            Sewing::Construction,
+        );
         assert_eq!(sewed, 1, "distance {distance}");
         let mut any = false;
         for e in b.edge_list().to_vec() {

@@ -58,14 +58,14 @@ pub const KNOWN: &[Known] = &[
         retired: false,
         reports_version: true,
     },
-    // Google's `agy` command line has no ACP mode; its ACP server is a separate download that the
-    // ACP registry lists (`agy_acp_server.par`, `agy_acp_server.exe` on Windows).
+    // Google's `agy` CLI supports ACP with `agy acp` (#22487); its standalone ACP server is also
+    // supported (`agy_acp_server.par`, `agy_acp_server.exe` on Windows).
     Known {
         id: "antigravity",
         name: "Google Antigravity",
-        programs: &["agy_acp_server.par", "agy_acp_server"],
+        programs: &["agy_acp_server.par", "agy_acp_server", "agy"],
         args: &[],
-        install: "download the Antigravity ACP server for your system (see agentclientprotocol.com/registry), unzip it and put agy_acp_server.par on your PATH",
+        install: "download the Antigravity ACP server for your system (see agentclientprotocol.com/registry), unzip it and put agy_acp_server.par on your PATH, or install the agy CLI",
         credentials: Some(".gemini/antigravity-acp/acp_token.json"),
         config_dir_var: None,
         key_vars: &["GEMINI_API_KEY"],
@@ -203,7 +203,8 @@ pub struct Found {
     /// Why its program doesn't start (#9034): asked for `--version`, it failed without printing
     /// one, as the `opencode.exe` of an npm install whose setup script didn't run does on Windows.
     pub problem: Option<String>,
-    /// Its one-line install hint, to reinstall it with.
+    /// Its one-line install hint, to reinstall it with. Empty when reinstalling wouldn't help:
+    /// `problem` then says on its own what to do.
     pub install: &'static str,
 }
 
@@ -350,6 +351,13 @@ fn probe(program: &Path, limit: Duration) -> Probe {
     probe_command(program, command_for(program), limit)
 }
 
+/// Ask the adapter `program` for its version, run by `node`.
+fn probe_with(node: &Path, program: &Path, limit: Duration) -> Probe {
+    let mut cmd = command_for(node);
+    cmd.arg(program);
+    probe_command(node, cmd, limit)
+}
+
 fn probe_command(program: &Path, mut cmd: Command, limit: Duration) -> Probe {
     #[cfg(windows)]
     {
@@ -425,11 +433,19 @@ fn uses_env_node(program: &Path) -> bool {
 /// These checks run only after the adapter fails on an old Node, on the discovery worker.
 /// All candidate probes share one time budget, so many installed versions cannot stall Refresh.
 fn compatible_node(dirs: &[PathBuf], limit: Duration) -> Option<PathBuf> {
+    node_in(dirs, limit, |version| node_import_attributes(version) == Some(true))
+}
+
+/// macOS' refusal to run a program built for another processor, as `env` prints it (#45686).
+const WRONG_PROCESSOR: &str = "Bad CPU type in executable";
+
+/// The first `node` in `dirs` that runs and whose version `accept`s.
+fn node_in(dirs: &[PathBuf], limit: Duration, accept: fn(&str) -> bool) -> Option<PathBuf> {
     let start = Instant::now();
     for dir in dirs.iter().take(64) {
         let Some(node) = find_in("node", std::slice::from_ref(dir)) else { continue };
         let remaining = limit.checked_sub(start.elapsed()).filter(|d| !d.is_zero())?;
-        if probe(&node, remaining).version.as_deref().and_then(node_import_attributes) == Some(true) {
+        if probe(&node, remaining).version.as_deref().is_some_and(accept) {
             return Some(node);
         }
     }
@@ -464,8 +480,16 @@ fn login_of(k: &Known, home: Option<&Path>) -> Login {
         None => k.credentials.zip(home).map(|(rel, h)| h.join(rel)),
     };
     let key = || k.key_vars.iter().any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    if file.as_ref().is_some_and(|f| f.is_file()) {
+        return Login::LooksLoggedIn;
+    }
+    if k.id == "antigravity"
+        && let Some(h) = home
+        && h.join(".gemini/antigravity-cli/antigravity-oauth-token").is_file()
+    {
+        return Login::LooksLoggedIn;
+    }
     match file {
-        Some(f) if f.is_file() => Login::LooksLoggedIn,
         _ if key() => Login::KeyInEnvironment,
         // Claude Code keeps its login in the keychain on macOS: the file says nothing there.
         _ if cfg!(target_os = "macos") && k.id == "claude" => Login::Unknown,
@@ -492,21 +516,37 @@ fn detect_in(dirs: &[PathBuf], home: Option<&Path>, limit: Duration) -> Detectio
         let login = login_of(k, home);
         let mut argv = vec![path.to_string_lossy().into_owned()];
         argv.extend(k.args.iter().map(|a| a.to_string()));
+        if k.id == "antigravity" && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("agy")) {
+            argv.push("acp".into());
+        }
         let mut result = if k.reports_version { probe(&path, limit) } else { Probe::default() };
-        if let Some(version) = result.old_node.as_deref() {
-            result.problem = Some(solidcraft_ui_text::format("ui.agent_chat_node_too_old", &[("version", version)]));
-            if uses_env_node(&path)
-                && let Some(node) = compatible_node(dirs, limit)
-            {
-                let mut cmd = command_for(&node);
-                cmd.arg(&path);
-                result = probe_command(&node, cmd, limit);
-                // Keep this interpreter for the live session as well as the version check.
-                argv.insert(0, node.to_string_lossy().into_owned());
+        // The interpreter to run the adapter with, when the one `env` picks can't.
+        let mut node = None;
+        let mut install = k.install;
+        if result.problem.as_deref().is_some_and(|p| p.contains(WRONG_PROCESSOR)) && uses_env_node(&path) {
+            if let Some(other) = node_in(dirs, limit, |_| true) {
+                result = probe_with(&other, &path, limit);
+                node = Some(other);
+            } else if let Some(tried) = find_in("node", dirs) {
+                result.problem = Some(tr!("ui.agent_chat_node_wrong_processor", node = &tried.to_string_lossy()));
+                install = "";
             }
         }
+        if let Some(version) = result.old_node.as_deref() {
+            result.problem = Some(tr!("ui.agent_chat_node_too_old", version = version));
+            if uses_env_node(&path)
+                && let Some(newer) = compatible_node(dirs, limit)
+            {
+                result = probe_with(&newer, &path, limit);
+                node = Some(newer);
+            }
+        }
+        // Keep this interpreter for the live session as well as the version check.
+        if let Some(node) = node {
+            argv.insert(0, node.to_string_lossy().into_owned());
+        }
         let Probe { version, problem, .. } = result;
-        d.found.push(Found { id: k.id, name: k.name, version, argv, login, problem, install: k.install });
+        d.found.push(Found { id: k.id, name: k.name, version, argv, login, problem, install });
     }
     d.took_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     d
@@ -639,6 +679,61 @@ mod tests {
             .env(CHILD, &root)
             .env("PATH", std::env::join_paths([old, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap())
             .env("NPM_CONFIG_PREFIX", root.join("modern"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// #45686: `env: node: Bad CPU type in executable` is about the `node`, not the agent.
+    #[test]
+    #[cfg(unix)]
+    fn a_node_adapter_skips_a_node_built_for_another_processor() {
+        crate::i18n::install();
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "SOLIDCRAFT_AGENT_NODE_CPU_TEST";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let (intel, native) = (root.join("intel"), root.join("native"));
+            let claude =
+                |dirs: &[PathBuf]| detect_in(dirs, Some(&root), Duration::from_secs(10)).found.into_iter().find(|f| f.id == "claude").unwrap();
+            let adapter = intel.join("claude-agent-acp").to_string_lossy().into_owned();
+
+            let found = claude(&[intel.clone(), native.clone()]);
+            assert_eq!(found.version.as_deref(), Some("1.2.3"), "{found:?}");
+            assert_eq!(found.problem, None);
+            assert_eq!(found.argv, vec![native.join("node").to_string_lossy().into_owned(), adapter.clone()]);
+
+            // No node that runs: name the one tried, and don't ask to reinstall the agent.
+            let found = claude(std::slice::from_ref(&intel));
+            assert_eq!(found.argv, vec![adapter]);
+            let problem = found.problem.clone().unwrap();
+            assert!(problem.contains(&intel.join("node").display().to_string()), "{problem}");
+            let detection = Detection { found: vec![found], ..Default::default() };
+            let entries = super::super::agents::entries_with(Some(&detection), &Default::default(), &Default::default());
+            assert_eq!(entries[0].problem_hint(), Some(problem));
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("sc agent node cpu-{}", std::process::id()));
+        let (intel, native) = (root.join("intel"), root.join("native"));
+        std::fs::create_dir_all(&intel).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+        for (path, script) in [
+            (intel.join("claude-agent-acp"), "#!/usr/bin/env node\n"),
+            // What macOS' `env` prints for a node it can't run.
+            (intel.join("node"), "#!/bin/sh\necho 'env: node: Bad CPU type in executable' >&2\nexit 126\n"),
+            (native.join("node"), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v22.0.0; else echo adapter 1.2.3; fi\n"),
+        ] {
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agent_chat::discover::tests::a_node_adapter_skips_a_node_built_for_another_processor", "--nocapture"])
+            .env(CHILD, &root)
+            .env("HOME", &root)
+            .env("PATH", std::env::join_paths([intel, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap())
+            .env_remove("NPM_CONFIG_PREFIX")
             .output()
             .unwrap();
         let _ = std::fs::remove_dir_all(root);
@@ -816,6 +911,37 @@ mod tests {
         assert_eq!(agy.and_then(|f| f.argv.get(1)), None, "the registry starts it without arguments");
         assert!(both.took_ms < 5000, "Antigravity's server was started to read a version");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn antigravity_cli_is_found_and_starts_with_acp_subcommand() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sc-agent-agy-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("sc-agent-agy-home-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli"))?;
+        let agy = root.join("agy");
+        std::fs::write(&agy, "#!/bin/sh\necho 1.5.16\n")?;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755))?;
+
+        let d = detect_in(std::slice::from_ref(&root), Some(&home), PROBE_LIMIT);
+        let Some(found) = d.found.iter().find(|f| f.id == "antigravity") else {
+            return Err("antigravity not found in first detection".into());
+        };
+        assert_eq!(found.argv, vec![agy.to_string_lossy().into_owned(), "acp".into()]);
+        assert_eq!(found.login, Login::NotLoggedIn);
+
+        std::fs::write(home.join(".gemini/antigravity-cli/antigravity-oauth-token"), "token")?;
+        let d2 = detect_in(std::slice::from_ref(&root), Some(&home), PROBE_LIMIT);
+        let Some(found2) = d2.found.iter().find(|f| f.id == "antigravity") else {
+            return Err("antigravity not found in second detection".into());
+        };
+        assert_eq!(found2.login, Login::LooksLoggedIn);
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(home);
+        Ok(())
     }
 
     #[test]

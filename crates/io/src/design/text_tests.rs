@@ -10,7 +10,14 @@ fn design() -> Document {
     let mut doc = Document::new("Text");
     let step = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
     doc.add_feature(
-        FeatureKind::Import { file: "part.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+        FeatureKind::Import {
+            file: "part.step".into(),
+            step: step.into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        },
         None,
     )
     .unwrap();
@@ -24,6 +31,7 @@ fn mesh() -> MeshData {
         triangles: vec![0, 1, 2].into(),
         color: Some([0.25, 0.5, 0.75]),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     }
 }
 
@@ -48,6 +56,16 @@ fn a_json_design_prints_as_saved() {
     assert_eq!(design_text(crlf.as_bytes()), text, "Windows line endings");
     let older = serde_json::to_string_pretty(&doc).unwrap();
     assert_eq!(design_text(older.as_bytes()), text, "the layout of builds before #626");
+}
+
+/// A `.json` design saved with a UTF-8 byte order mark prints the same text as without it.
+#[test]
+fn a_json_design_with_a_byte_order_mark_prints_as_json() {
+    let doc = design();
+    let saved = write_design(&doc).unwrap();
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&saved);
+    assert_eq!(design_text(&with_bom), design_text(&saved));
 }
 
 /// A container prints its `container.json` on one line and its design laid out, then one line per
@@ -80,7 +98,9 @@ fn a_container_prints_its_design_and_one_line_per_part() {
 fn a_preview_does_not_change_the_text() {
     let doc = design();
     let plain = write_design_container(&doc).unwrap();
-    let with = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()] })).unwrap();
+    let with =
+        write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()], ..Default::default() }))
+            .unwrap();
     assert!(PackageReader::new(std::io::Cursor::new(with.as_slice())).unwrap().has_part("cache/preview.bin"), "the preview is saved");
     assert_eq!(design_text(&with), design_text(&plain));
 }

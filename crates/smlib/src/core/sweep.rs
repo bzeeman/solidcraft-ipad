@@ -1,15 +1,12 @@
 //! Extrusions, revolutions, sweeps, lofts and planar faces on solidcore: the C API's logic round
 //! SM_API's sweeps, ported from the fork's `capi/src/smlib_sweeps.cpp` (`coord_ok`, `unit`,
-//! `line`, `arc`, `nurbs`, `parse`, `finish`, `straight`, `circular`, `joined`,
-//! `put_motion`, `turned`, `Rigid`, `Segment`, `segmented`, `carried`, `piecewise`, `maps_ok`, `placed`, `put_curve`, and the entry points
+//! `line`, `arc`, `nurbs`, `parse`, `finish`, `maps_ok`, `placed`, and the entry points
 //! `smlib_planar_faces`, `smlib_extrude`, `smlib_revolve`, `smlib_sweep_placed`, `smlib_loft`,
 //! `smlib_loft_to_point`, `smlib_sweep_stations`, `smlib_project_curves`, `smlib_face_section`,
-//! and `smlib_screw_sweep` and `smlib_screw_sweep_radial` with `Screw`, `Stations`,
-//! `lift_error`, `offset_error`, `path`, `path_curve`, `axial_radius`, `cylinder_piece`,
-//! `screw_wall` and `screw_sweep`).
+//! and `smlib_screw_sweep` and `smlib_screw_sweep_radial`).
 //!
-//! Planar faces, extrusions, revolutions, lofts, lofts to a point, station sweeps, projected curves
-//! and face sections are solidcore-ops' ([`solidcore_ops::sweep`]), the faces picked by point
+//! Planar faces, extrusions, revolutions, sweeps along a path, lofts, lofts to a point, screw sweeps,
+//! projected curves and face sections are solidcore-ops' ([`solidcore_ops::sweep`]), the faces picked by point
 //! through [`solidcore_ops::pick::faces`]; a
 //! straight extrusion's runs of arcs on one circle (`one_wall_per_circle` there) are joined by
 //! [`solidcore_ops::sweep::join_circle_runs`] first.
@@ -19,51 +16,32 @@
 //! for: a closed manifold solid when the ends are capped ([`Error::NotSolid`] otherwise), never a
 //! body without faces ([`Error::Empty`]).
 //!
-//! The screw sweeps are the capi's own: it builds their walls from SMLib's B-spline surfaces,
-//! cylinders and face builders (`Stations`, `screw_wall`, `cylinder_piece`), with no SM_API
-//! sweep behind them, and solidcore leaves them to the capi (solidcore PR #1326, closed as
-//! fork-only; #1162 and #1163 triaged not applicable). So they are ported here.
+//! The screw sweeps are the kernel's (`sweep::screw`, through
+//! [`solidcore_ops::sweep::screw_sweep_with`]): its walls built from the screw motion itself,
+//! span by span, lines parallel to the axis as exact cylinder pieces, the B-spline walls joined
+//! across the cylinders' half turns when asked (a thread's continuous flanks).
 
 use std::f64::consts::{PI, TAU};
 
+use solidcore::SolidError;
+use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::p3::compute_crvs_normal;
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::ellipse::Ellipse;
 use solidcore::curve::line::Line;
-use solidcore::geom::axis2_placement::Axis2Placement;
-use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
-use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, CurveCanonical, KnotType};
-use solidcore::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
-use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use solidcore::primitive::primitive_creation::SweepOptions;
-use solidcore::surface::cone::Cone;
-use solidcore::surface::surface::Surface;
-use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_curve_sweep_with_placements, create_linear_sweep, create_rotational_sweep,
-    create_taper_extrude_with_corner,
-};
-use solidcore::sweep::api_surfaces::create_skin_primitive;
-use solidcore::topology::brep::p1 as brep_p1;
-use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
-use solidcore::topology::brep::p3::new_brep;
-use solidcore::topology::brep::p4::stitch_faces;
-use solidcore::topology::brep::p5::{StitchAndOrientOptions, stitch_and_orient};
-use solidcore::topology::brep::p7::copy_faces;
-use solidcore::topology::brep::p8::{
-    FaceBuildEnv, create_face_from_surface, create_faces_with_curves, create_planar_face_with_3d_curves, create_planar_faces_with_3d_curves,
-};
-use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{Brep, FaceId};
-use solidcore::{EntityRef, SolidError};
+use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use solidcore::sweep::api_brep::{CornerRefusal, OffsetCornerType, TaperExtrude, create_taper_extrude_matching};
+use solidcore::topology::Brep;
+use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore_ops::sweep::{ClosingPart as KPart, EdgeMatching, skin_with_round_walls};
 
 use super::blend::status;
 use super::{Body, run};
-use crate::sweeps::{Affine, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
-use crate::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS};
+use crate::sweeps::{Affine, ClosingPart, Curve as Profile, DraftCorner, Ends, MAX_CURVES, MAX_STATION_CURVES, MAX_STATIONS, SweepFrame};
+use crate::sweeps::{CURVE_MAX_DEGREE, CURVE_MAX_POINTS, WallClosing, closing_size};
 use crate::{Error, Result};
 
 /// The capi's statuses as SolidCraft errors: an operation's own result.
@@ -75,8 +53,8 @@ const MAX_COORD: f64 = 1e9;
 /// `SMLIB_FLAT_MAX_LEN`: most reals a curve list may hold.
 const FLAT_MAX_LEN: usize = 1 << 27;
 
-/// `SMLIB_SCREW_MAX_TURNS`.
-const SCREW_MAX_TURNS: f64 = 200.0;
+/// `SMLIB_SCREW_MAX_TURNS`: solidcore-ops' bound, as many turns as the kernel's spans hold.
+const SCREW_MAX_TURNS: f64 = solidcore_ops::sweep::SCREW_MAX_TURNS;
 
 /// `SMLIB_SCREW_MAX_LAW`.
 const SCREW_MAX_LAW: usize = 1024;
@@ -118,27 +96,28 @@ fn line(start: [f64; 3], end: [f64; 3]) -> Out<Curve> {
 }
 
 /// `arc`: centre, unit axis, unit reference direction (square to the axis), radius, start and
-/// end angles (radians, counter-clockwise about the axis from the reference).
+/// end angles (radians, counter-clockwise about the axis from the reference). The capi's
+/// argument checks, then the kernel's one arc of a definition ([`Ellipse::arc`], as
+/// solidcore-ops makes its arcs), so a curve list here makes the curves ops' own would.
 fn arc(k: &Kernel, center: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64, start: f64, end: f64) -> Out<Curve> {
     if !coord_ok(&center) || ![radius, start, end].iter().all(|x| x.is_finite()) {
         return Err(Error::Argument);
     }
-    let (Some(axis), Some(r)) = (unit(axis), unit(reference)) else { return Err(Error::Argument) };
-    if axis.dot(r).abs() > 1e-9 {
+    let (Some(a), Some(r)) = (unit(axis), unit(reference)) else { return Err(Error::Argument) };
+    if a.dot(r).abs() > 1e-9 {
         return Err(Error::Argument);
     }
     let sweep = end - start;
     if !(radius > 1e-9 && radius < MAX_COORD) || start.abs() > 1e6 || !(sweep > 1e-9 && sweep <= TAU * (1.0 + 1e-12)) {
         return Err(Error::Argument);
     }
-    // The circle's own parameter starts at the arc's start: SMLib takes intervals in degrees
-    // within [-360, 360].
-    let y = axis.cross(r);
-    let x0 = r * start.cos() + y * start.sin();
-    let y0 = axis.cross(x0);
-    let frame = Axis2Placement::new(v3(center), x0, y0);
-    let degrees = Extent1d::from_min_max(0.0, (sweep * 180.0 / PI).min(360.0));
-    called(Ellipse::create_canonical_circle(k, &frame, radius, Some(&degrees), None)).map(Curve::from)
+    let definition = ArcDefinition { centre: v3(center), axis: v3(axis), reference: v3(reference), radius, start, end };
+    match Ellipse::arc(k, &definition) {
+        Ok(c) => Ok(Curve::from(c)),
+        // the kernel's own checks of the definition: an argument refused, as the capi words it
+        Err(SolidError::InvalidInput { .. }) => Err(Error::Argument),
+        Err(e) => Err(status(e)),
+    }
 }
 
 /// `nurbs`: control points (x, y, z, weight), then points + degree + 1 knots, clamped (end
@@ -267,7 +246,8 @@ pub(crate) fn planar_faces(loops: &[Profile]) -> Result<Body> {
 /// drafted ([`solidcore_ops::sweep::extrude`]). A straight extrusion's runs of arcs on one
 /// circle are one arc first, as the fork's capi joins them (7dee48f), so that a circle drawn in
 /// pieces sweeps one wall ([`solidcore_ops::sweep::join_circle_runs`], at the model's zone
-/// tolerance).
+/// tolerance). A capped one's arcs stay apart where its loops touch
+/// ([`solidcore_ops::sweep::join_circle_runs_of_region`]).
 pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     if !distance.is_finite() || !(distance > 1e-9 && distance < MAX_COORD) || !draft.is_finite() || draft.abs() >= PI / 2.0 - 1e-6 {
         return Err(Error::Argument);
@@ -276,12 +256,14 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
         return Err(Error::Argument);
     }
     if draft != 0.0 {
-        return drafted(profile, direction, distance, draft, corner, cap);
+        return drafted_keeping_cap(profile, direction, distance, draft, corner, cap);
     }
     const CALL: &str = "smlib_extrude";
     let curves = ops_curves(profile);
     let tol = super::call::ops_as(CALL, &[], sweep_error, solidcore_ops::sweep::zone_tolerance)?;
-    let curves = super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::join_circle_runs(&curves, tol))?;
+    let curves = super::call::ops_as(CALL, &[], sweep_error, || {
+        if cap { solidcore_ops::sweep::join_circle_runs_of_region(&curves, tol) } else { solidcore_ops::sweep::join_circle_runs(&curves, tol) }
+    })?;
     super::call::ops_as(CALL, &[], sweep_error, || {
         solidcore_ops::sweep::extrude(&curves, direction, distance, 0.0, solidcore_ops::sweep::DraftCorner::default(), cap)
     })
@@ -291,7 +273,29 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
 /// direction used only for the side the taper goes (the sign of its dot with the profile's
 /// normal), as the capi takes it; still smlib's own, since solidcore-ops' drafted extrusion
 /// asks the profile to be square to the direction.
-fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
+fn drafted_keeping_cap(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
+    let build = |matching| drafted(profile, direction, distance, draft, corner, cap, matching);
+    if !cap || corner == DraftCorner::Round {
+        return build(EdgeMatching::Wide);
+    }
+    // Judged as the application keeps the solid, whose record's tolerances take up gaps the solid
+    // as made still shows: only one its own check refuses is built the other way.
+    solidcore_ops::sweep::narrowest_cap_kept(build, |made| match made {
+        Ok(body) => body.copy().ok().and_then(super::blend::judged_as_kept) == Some(true),
+        Err(e) => matches!(e, Error::Argument | Error::Corner { .. } | Error::NotExact | Error::Cancelled(_) | Error::Unported(_)),
+    })
+}
+
+/// [`drafted_keeping_cap`] with its walls' edges matched one way ([`EdgeMatching`]).
+fn drafted(
+    profile: &[Profile],
+    direction: [f64; 3],
+    distance: f64,
+    draft: f64,
+    corner: DraftCorner,
+    cap: bool,
+    matching: EdgeMatching,
+) -> Result<Body> {
     making("smlib_extrude", |k| {
         let Some(dir) = unit(direction) else { return Ok(Err(Error::Argument)) };
         let curves = match parse(k, profile) {
@@ -309,7 +313,10 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
         if along.abs() < 1.0 - 1e-9 {
             return Ok(Err(Error::Argument));
         }
-        let height = if along > 0.0 { distance } else { -distance };
+        // The extrusion's normal is the direction, given (#29562): left to work it out from the
+        // curves, the taper extrusion snaps one within about 11.5° of ±Z to ±Z, and a profile
+        // on a plane tilted less than that rose straight up.
+        let (height, side) = if along > 0.0 { (distance, dir) } else { (-distance, -dir) };
         let angle = draft * 180.0 / PI;
         // The fork's corner rules (54148db, e8f23e0): the curvature rule continues each wall as
         // itself, the tangent rule a profile of lines and arcs as their tangent planes
@@ -320,56 +327,108 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
             DraftCorner::Tangent => OffsetCornerType::LinearExtension,
             DraftCorner::Round => OffsetCornerType::FilletCorner,
         };
-        match create_taper_extrude_with_corner(k, &refs, height, angle, if cap { 3 } else { 0 }, rule) {
+        match create_taper_extrude_matching(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule, matching) {
             Ok(TaperExtrude::Solid(r)) => finish(r, cap),
-            Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
+            Ok(TaperExtrude::Refused(r)) => {
+                let build = |height: f64, angle: f64| {
+                    create_taper_extrude_matching(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule, matching).ok()
+                };
+                let (r, closing) = first_closing(r, height, angle, build);
+                Ok(Err(corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]), closing)))
+            }
             Err(e) => Ok(Err(status(e))),
         }
     })
 }
 
-/// The capi's statuses for a draft corner whose continued curves do not meet, and for a wall that
-/// closes before the far end.
-const ERR_CORNER_APART: i32 = -1108;
-const ERR_WALL_CLOSES: i32 = -1109;
+/// Tries of [`first_closing`]: each finds a wall that closes lower than the last.
+const CLOSING_TRIES: usize = 6;
 
-/// A refused draft corner of the kernel's drafted extrusion, as [`corner_refused`] words it.
-fn refused(r: CornerRefusal) -> Error {
-    corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]))
+/// How far short of a closing [`first_closing`] tries a build, as a share of the way to it: past
+/// the kernel's tolerance for any part of a profile it can draw, and past what a caller's tool
+/// runs beyond the distance asked for.
+const SHORT_OF_CLOSING: f64 = 0.002;
+
+/// The wall of a refused draft of `height` (signed) and `angle` (degrees) that closes lowest, and
+/// where: `refusal`, or the one a shorter draft is refused for. `build` drafts the same profile
+/// over a height at an angle; a distance or an angle is named only when that built.
+fn first_closing(
+    mut refusal: CornerRefusal,
+    height: f64,
+    angle: f64,
+    mut build: impl FnMut(f64, f64) -> Option<TaperExtrude>,
+) -> (CornerRefusal, Option<WallClosing>) {
+    let Some(mut at) = refusal.closes else { return (refusal, None) };
+    let mut depth = at.share * height.abs();
+    // rounded down to what the words say, so that what is named is what was built
+    let under = |x: f64| (x * (1.0 - SHORT_OF_CLOSING) * 1e4).floor() / 1e4;
+    let mut distance = None;
+    for _ in 0..CLOSING_TRIES {
+        let tried = under(depth);
+        if !(tried > 0.0) {
+            break;
+        }
+        match build(tried.copysign(height), angle) {
+            Some(TaperExtrude::Solid(_)) => {
+                distance = Some(tried);
+                break;
+            }
+            Some(TaperExtrude::Refused(lower)) => {
+                let Some(closes) = lower.closes else { break };
+                (refusal, at, depth) = (lower, closes, closes.share * tried);
+            }
+            None => break,
+        }
+    }
+    let slope = (angle / 180.0 * PI).abs();
+    let gentler = under(cad_geom::extrude::draft_over(cad_geom::extrude::draft_offset(depth, slope), height) * 180.0 / PI);
+    let draft = (gentler > 0.0 && matches!(build(height, gentler.copysign(angle)), Some(TaperExtrude::Solid(_)))).then_some(gentler);
+    let part = match at.part {
+        KPart::Strip => ClosingPart::Strip,
+        KPart::Arc => ClosingPart::Arc,
+        KPart::Other => ClosingPart::Other,
+    };
+    let size = (part != ClosingPart::Other).then(|| closing_size(part, depth, slope));
+    (refusal, Some(WallClosing { depth, part, size, distance, draft }))
 }
 
-/// A refused draft corner, `why` at `at`, as the capi reports it: [`Error::Corner`] where the
-/// point is finite, else the reason's own error.
-fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>) -> Error {
+/// A refused draft corner, `why` at `at` (`closing` there), as the capi reports it:
+/// [`Error::Corner`] where the point is finite, else the
+/// reason without the place.
+fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>, closing: Option<WallClosing>) -> Error {
     use solidcore_ops::sweep::CornerRefusal as TaperCornerRefusal;
+    let rejected = |reason| Error::Rejected { operation: "smlib_extrude", reason };
     let (why, otherwise) = match why {
-        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, Error::Status(ERR_CORNER_APART)),
-        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, Error::Status(ERR_WALL_CLOSES)),
+        TaperCornerRefusal::Apart => (crate::sweeps::CornerRefusal::Apart, rejected("the draft's continued curves do not meet at a corner")),
+        TaperCornerRefusal::WallCloses => (crate::sweeps::CornerRefusal::WallCloses, rejected("the draft closes a wall before the far end")),
         TaperCornerRefusal::NotExact => (crate::sweeps::CornerRefusal::NotExact, Error::NotExact),
     };
     match at {
-        Some(at) if at.iter().all(|x| x.is_finite()) => Error::Corner { why, at },
+        Some(at) if at.iter().all(|x| x.is_finite()) => Error::Corner { why, at, closing },
         _ => otherwise,
     }
 }
 
 /// solidcore-ops' refusal of a sweep as the capi's: a draft corner as [`corner_refused`] words
-/// it, a result that is not a solid as [`Error::NotSolid`], the rest as solidcore-ops' blends
+/// it, a result that is not a solid as [`Error::no_solid`] does, the rest as solidcore-ops' blends
 /// and stitches are worded ([`super::blend::refused`]).
 fn sweep_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
-    if e.not_solid_test().is_some() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e) {
+        return no_solid;
     }
     match e {
-        solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at),
+        solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at, None),
         solidcore_ops::Error::Empty => Error::Empty,
         solidcore_ops::Error::NotSolid => Error::NotSolid,
+        // in solidcore-ops' own words
+        e @ solidcore_ops::Error::SectionPastCorner { .. } => Error::Refused(e),
+        e @ solidcore_ops::Error::Refused { reason: solidcore_ops::sweep::RUNS_INTO_ITSELF, .. } => Error::Refused(e),
         e => super::blend::refused(call, e, detail),
     }
 }
 
 /// A curve list as solidcore-ops takes it: the same curves.
-fn ops_curves(curves: &[Profile]) -> Vec<solidcore_ops::sweep::Curve> {
+pub(super) fn ops_curves(curves: &[Profile]) -> Vec<solidcore_ops::sweep::Curve> {
     use solidcore_ops::sweep::Curve as Ops;
     curves
         .iter()
@@ -393,65 +452,6 @@ pub(crate) fn revolve(profile: &[Profile], origin: [f64; 3], axis: [f64; 3], ang
     super::call::ops_as("smlib_revolve", &[], sweep_error, || solidcore_ops::sweep::revolve(&curves, origin, axis, angle, cap))
 }
 
-/// `straight`: whether the path is lines end to end along one direction; then that unit
-/// direction and the path's length.
-fn straight(k: &Kernel, path: &[Curve]) -> solidcore::Result<Option<(Vec3, f64)>> {
-    let (mut dir, mut distance, mut prev) = (None::<Vec3>, 0.0, None::<Point3>);
-    for c in path {
-        if !matches!(c.kind(), CurveKind::Line(_)) {
-            return Ok(None);
-        }
-        let (a, b) = ends(k, c)?;
-        if prev.is_some_and(|p| (a - p).length() > 1e-9) {
-            return Ok(None);
-        }
-        prev = Some(b);
-        let d = b - a;
-        let l = d.length();
-        if !(l > 1e-12) {
-            return Ok(None);
-        }
-        let d = d * (1.0 / l);
-        match dir {
-            None => dir = Some(d),
-            Some(u) if d.dot(u) < 1.0 - 1e-12 => return Ok(None),
-            Some(_) => {}
-        }
-        distance += l;
-    }
-    Ok(dir.map(|d| (d, distance)))
-}
-
-/// `circular`: whether the path is arcs end to end about one axis; then the centre, the unit axis
-/// they turn about counter-clockwise and the total angle (radians).
-fn circular(k: &Kernel, given: &[Profile], path: &[Curve]) -> solidcore::Result<Option<(Point3, Vec3, f64)>> {
-    if given.len() != path.len() || path.is_empty() {
-        return Ok(None);
-    }
-    let (mut first, mut prev, mut angle) = (None::<(Point3, Vec3, f64)>, None::<Point3>, 0.0);
-    for (g, c) in given.iter().zip(path) {
-        let Profile::Arc { center, axis, radius, start, end, .. } = g else { return Ok(None) };
-        let (ctr, kv) = (v3(*center), v3(*axis));
-        let kv = kv * (1.0 / kv.length());
-        let (a, b) = ends(k, c)?;
-        match first {
-            None => first = Some((ctr, kv, *radius)),
-            Some((c0, k0, r0)) => {
-                if (ctr - c0).length() > 1e-9
-                    || kv.dot(k0) < 1.0 - 1e-12
-                    || (radius - r0).abs() > 1e-9
-                    || prev.is_none_or(|p| (a - p).length() > 1e-9)
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        prev = Some(b);
-        angle += end - start;
-    }
-    Ok(first.filter(|_| angle <= TAU * (1.0 + 1e-12)).map(|(c, kv, _)| (c, kv, angle)))
-}
-
 /// A curve's B-spline (`SM_CAST_PTR(SmBSplineCurve, c)`: SMLib's lines and circles are
 /// B-splines too); `None` for another kind.
 fn bspline(c: &Curve) -> solidcore::Result<Option<BSplineCurve>> {
@@ -463,459 +463,68 @@ fn bspline(c: &Curve) -> solidcore::Result<Option<BSplineCurve>> {
     })
 }
 
-/// `joined`: a path of end-to-end curves as one B-spline (`CreateCurveSweep` takes one curve).
-fn joined(path: &[Curve]) -> solidcore::Result<Out<BSplineCurve>> {
-    let mut parts = Vec::with_capacity(path.len());
-    for c in path {
-        let Some(b) = bspline(c)? else { return Ok(Err(Error::Argument)) };
-        parts.push(b);
-    }
-    if parts.len() == 1 {
-        return Ok(parts.pop().ok_or(Error::Argument));
-    }
-    Ok(called(BSplineCurve::create_by_joining(&mut parts, None)))
-}
-
-/// `turned`: `v` turned `angle` right-handed about the unit `k` (Rodrigues).
-fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    v * angle.cos() + k.cross(v) * angle.sin() + k * (k.dot(v) * (1.0 - angle.cos()))
-}
-
-/// `put_motion`: a placement as its columns and translation.
-fn motion(x: Vec3, y: Vec3, z: Vec3, t: Vec3) -> Affine {
-    Affine { m: [[x.x, x.y, x.z], [y.x, y.y, y.z], [z.x, z.y, z.z]], t: [t.x, t.y, t.z] }
-}
-
-/// A rigid motion p -> R p + t, R by its columns (`Rigid`).
-#[derive(Clone, Copy)]
-struct Rigid {
-    x: Vec3,
-    y: Vec3,
-    z: Vec3,
-    t: Vec3,
-}
-
-impl Rigid {
-    const IDENTITY: Rigid =
-        Rigid { x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0), z: Vec3::new(0.0, 0.0, 1.0), t: Vec3::new(0.0, 0.0, 0.0) };
-
-    /// This motion, then a turn of `angle` right-handed about the unit `k` through `c`.
-    fn turned_by(&self, c: Vec3, k: Vec3, angle: f64) -> Rigid {
-        Rigid { x: turned(self.x, k, angle), y: turned(self.y, k, angle), z: turned(self.z, k, angle), t: c + turned(self.t - c, k, angle) }
-    }
-
-    /// This motion, then a move by `d`.
-    fn moved_by(&self, d: Vec3) -> Rigid {
-        Rigid { t: self.t + d, ..*self }
-    }
-
-    /// As the placement `SmCurve::Transform` takes: the world frame's image.
-    fn placement(&self) -> Axis2Placement {
-        Axis2Placement::new(self.t, self.x, self.y)
-    }
-
-    fn motion(&self) -> Affine {
-        motion(self.x, self.y, self.z, self.t)
-    }
-}
-
-/// One segment of a path of lines and arcs (`Segment`): a line from `a` along the unit `dir` for
-/// `length`, or an arc turning `angle` (radians) right-handed about the unit `k` through `c`,
-/// `length` along.
-#[derive(Clone, Copy)]
-struct Segment {
-    arc: bool,
-    dir: Vec3,
-    c: Vec3,
-    k: Vec3,
-    angle: f64,
-    length: f64,
-}
-
-impl Segment {
-    /// The motion `m` carried `s` of the way along (0 <= s <= length).
-    fn carry(&self, m: &Rigid, s: f64) -> Rigid {
-        if self.arc { m.turned_by(self.c, self.k, self.angle * s / self.length) } else { m.moved_by(self.dir * s) }
-    }
-}
-
-/// `segmented`: whether `path` (parsed from `given`) is two or more lines and arcs end to end,
-/// each leaving in the direction the one before arrives in, and not closed: then its segments.
-fn segmented(k: &Kernel, given: &[Profile], path: &[Curve]) -> solidcore::Result<Option<Vec<Segment>>> {
-    if given.len() != path.len() || path.len() < 2 {
-        return Ok(None);
-    }
-    let unit = |v: Vec3| v * (1.0 / v.length());
-    let mut out = Vec::with_capacity(path.len());
-    // The direction the path arrives in at the end of the segment before, and where it ends.
-    let (mut before, mut first, mut prev) = (None::<Vec3>, None::<Point3>, None::<Point3>);
-    for (g, c) in given.iter().zip(path) {
-        let (a, b) = ends(k, c)?;
-        let (seg, leaving, arriving) = match g {
-            Profile::Line { .. } => {
-                let length = (b - a).length();
-                if !(length > 1e-12) {
-                    return Ok(None);
-                }
-                let dir = (b - a) * (1.0 / length);
-                (Segment { arc: false, dir, c: Vec3::new(0.0, 0.0, 0.0), k: Vec3::new(0.0, 0.0, 0.0), angle: 0.0, length }, dir, dir)
-            }
-            Profile::Arc { center, axis, radius, start, end, .. } => {
-                let (ctr, kv) = (v3(*center), unit(v3(*axis)));
-                let angle = end - start;
-                let seg = Segment { arc: true, dir: Vec3::new(0.0, 0.0, 0.0), c: ctr, k: kv, angle, length: radius * angle };
-                (seg, unit(kv.cross(a - ctr)), unit(kv.cross(b - ctr)))
-            }
-            _ => return Ok(None),
-        };
-        match (first, prev, before) {
-            (None, ..) => first = Some(a),
-            (Some(_), Some(p), Some(d)) => {
-                if (a - p).length() > 1e-9 || leaving.dot(d) < 1.0 - 1e-12 {
-                    return Ok(None);
-                }
-            }
-            _ => return Ok(None),
-        }
-        prev = Some(b);
-        before = Some(arriving);
-        out.push(seg);
-    }
-    match (first, prev) {
-        (Some(f), Some(p)) if (f - p).length() > 1e-6 => Ok(Some(out)),
-        _ => Ok(None),
-    }
-}
-
-/// `loops`: the runs of curves, given by their `ends` in order, that each close a loop (each
-/// run's curves end to end, the last ending where the first starts, within 10⁻⁶). One run of all
-/// of them when they do not split into closed loops.
-fn loops(ends: &[(Point3, Point3)]) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    let mut first = None;
-    for (i, &(a, b)) in ends.iter().enumerate() {
-        let start = *first.get_or_insert(a);
-        if (b - start).length() <= 1e-6 {
-            out.push(from..i + 1);
-            from = i + 1;
-            first = None;
-        }
-    }
-    if from != ends.len() || out.is_empty() {
-        return std::iter::once(0..ends.len()).collect();
-    }
-    out
-}
-
-/// `carried`: copies of the profile's curves carried by `m`.
-fn carried(k: &Kernel, profile: &[Curve], m: &Rigid) -> solidcore::Result<Vec<Curve>> {
-    let at = m.placement();
-    let mut out = Vec::with_capacity(profile.len());
-    for c in profile {
-        let mut copy = c.clone();
-        copy.transform(k, &at, None).map_err(|_| SolidError::sm_err("SmCurve::Transform"))?;
-        out.push(copy);
-    }
-    Ok(out)
-}
-
-/// `piecewise`: the profile swept along a path of lines and arcs, turning with it: each segment
-/// swept on its own, exactly (a line by SM_API's linear sweep, an arc by its rotational sweep), the
-/// profile carried from each to the next, and the walls sewn along the sections they share; with
-/// the motions to the first section, the one half-way along and the last.
-fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> solidcore::Result<Out<(Brep, [Affine; 3])>> {
-    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    let mut m = Rigid::IDENTITY;
-    let mut starts = Vec::with_capacity(segs.len());
-    let mut total = 0.0;
-    for g in segs {
-        starts.push(m);
-        total += g.length;
-        let section = carried(k, profile, &m)?;
-        let refs: Vec<Option<&Curve>> = section.iter().map(Some).collect();
-        let piece = if g.arc {
-            create_rotational_sweep(k, &refs, g.c, g.k, g.angle * 180.0 / PI, false)
-        } else {
-            create_linear_sweep(k, &refs, g.dir, g.length, false)
-        };
-        let mut piece = match piece {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(status(e))),
-        };
-        let faces = brep_p1::faces(&piece, None)?;
-        let mut state = ArenaNotifyState::new(&piece);
-        state.seed(&b);
-        let mut env = state.env(None);
-        let key_of = env.key_of;
-        let this_face = |f: FaceId| key_of(EntityRef::Face(f));
-        match copy_faces(k, &mut piece, &faces, &mut b, false, &this_face, &mut env) {
-            Ok((_, true)) => {}
-            Ok((_, false)) => return Ok(Err(status(SolidError::sm_err("CopyFaces")))),
-            Err(e) => return Ok(Err(status(e))),
-        }
-        m = g.carry(&m, g.length);
-    }
-    let Some(&start) = starts.first() else { return Ok(Err(Error::Argument)) };
-    if cap {
-        // The caps: the profile where the path starts and where it ends.
-        for at in [start, m] {
-            let section = carried(k, profile, &at)?;
-            let (region, tol) = (b.infinite_region(), b.tolerance());
-            if let Err(e) = build_faces(&mut b, |b, fenv| create_planar_faces_with_3d_curves(k, b, region, &section, tol, fenv)) {
-                return Ok(Err(status(e)));
-            }
-        }
-    }
-    if let Err(e) = stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()) {
-        return Ok(Err(status(e)));
-    }
-    b.refresh_cached_topology();
-    let mut half = 0.5 * total;
-    let mut middle = m;
-    for (i, (g, from)) in segs.iter().zip(&starts).enumerate() {
-        if half <= g.length || i + 1 == segs.len() {
-            middle = g.carry(from, half.min(g.length));
-            break;
-        }
-        half -= g.length;
-    }
-    Ok(Ok((b, [start.motion(), middle.motion(), m.motion()])))
-}
-
 /// `smlib_sweep_placed`: `profile` swept along `path`, with the rigid motions that placed it at
-/// the start, half way and the end. Along a straight path the sweep is SM_API's linear sweep, and
-/// turning with arcs about one axis its rotational sweep: both build the walls exactly, as the
-/// sweep piece by piece does along lines and arcs that turn with the path ([`piecewise`]).
+/// the start, half way and the end. All of it is solidcore-ops': along a straight path, arcs about
+/// one axis, or lines and arcs end to end that turn with the path, its exact sweep
+/// ([`solidcore_ops::sweep::sweep_along_open_path`]); round one closed loop of lines and arcs, its
+/// exact sweep round it ([`solidcore_ops::sweep::sweep_round_closed_path`]); along any other path,
+/// or a closed loop that sweep refuses, its curve sweep ([`solidcore_ops::sweep::curve_sweep`]).
+/// Both sweep each loop of a capped profile on its own round a closed path and take the holes'
+/// tubes from the first loop's. The capi's contract holds for each: a closed manifold solid when
+/// capped, faces otherwise.
 pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFrame, cap: bool) -> Result<(Body, [Affine; 3])> {
-    let mut placed = [motion(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 0.0)); 3];
-    let body = making("smlib_sweep", |k| {
-        let (curves, along) = match (parse(k, profile), parse(k, path)) {
-            (Ok(c), Ok(p)) => (c, p),
-            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
-        };
-        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-        if let Some((dir, distance)) = straight(k, &along)? {
-            let r = match create_linear_sweep(k, &refs, dir, distance, cap) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
-            };
-            for (j, m) in placed.iter_mut().enumerate() {
-                let t = dir * (distance * 0.5 * j as f64);
-                m.t = [t.x, t.y, t.z];
-            }
-            return finish(r, cap);
-        }
-        if frame == SweepFrame::Follow
-            && let Some((centre, axis, angle)) = circular(k, path, &along)?
-        {
-            let degrees = (angle * 180.0 / PI).min(360.0);
-            let r = match create_rotational_sweep(k, &refs, centre, axis, degrees, cap) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
-            };
-            let len = axis.length();
-            if !(len > 0.0) {
-                return Ok(Err(Error::Argument));
-            }
-            let kv = axis * (1.0 / len);
-            let turn = degrees * PI / 180.0;
-            for (j, m) in placed.iter_mut().enumerate() {
-                let a = turn * 0.5 * j as f64;
-                let t = centre - turned(centre, kv, a);
-                let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
-                *m = motion(x, y, z, t);
-            }
-            return finish(r, cap);
-        }
-        // Along lines and arcs, turning with the path, the sweep is exact piece by piece.
-        if frame == SweepFrame::Follow
-            && let Some(segs) = segmented(k, path, &along)?
-        {
-            return Ok(match piecewise(k, &curves, &segs, cap)? {
-                Ok((b, motions)) => {
-                    placed = motions;
-                    finish(b, cap)?
-                }
-                Err(e) => Err(e),
-            });
-        }
-        let path_curve = match joined(&along)? {
-            Ok(b) => Curve::from(b),
-            Err(e) => return Ok(Err(e)),
-        };
-        // Round a closed path the profile comes back onto itself: the walls close on each other
-        // there, where caps would lie on top of each other inside the solid.
-        let (Some(head), Some(tail)) = (along.first(), along.last()) else { return Ok(Err(Error::Argument)) };
-        let closed = (ends(k, head)?.0 - ends(k, tail)?.1).length() <= 1e-6;
-        // `SmApiCreateCurveSweep` with `bProfileAtPathStart` (fork 2dd71a0), so the profile is
-        // swept where it lies, and the placements it reports (fork 5d3939e).
-        let options = SweepOptions {
-            cap_ends: cap && !closed,
-            translational_sweep: frame == SweepFrame::Translate,
-            profile_at_path_start: true,
-            ..SweepOptions::default()
-        };
-        // Round a closed path each loop of the profile closes into a tube of its own, and the
-        // curve sweep makes each tube bound a solid of its own: a hole's tube would add its
-        // volume instead of taking it away. So there each loop is swept on its own, and the
-        // holes' tubes (the loops after the first, as a region lists them) are taken from the
-        // first loop's.
-        let mut groups: Vec<std::ops::Range<usize>> = std::iter::once(0..curves.len()).collect();
-        if closed && cap {
-            let mut at = Vec::with_capacity(curves.len());
-            for c in &curves {
-                at.push(ends(k, c)?);
-            }
-            groups = loops(&at);
-        }
-        let mut whole: Option<Brep> = None;
-        for (i, g) in groups.into_iter().enumerate() {
-            let Some(group) = curves.get(g) else { return Ok(Err(Error::Argument)) };
-            let refs: Vec<Option<&Curve>> = group.iter().map(Some).collect();
-            let r = match create_curve_sweep_with_placements(k, &refs, Some(&path_curve), None, None, Some(&options)) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(status(e))),
-            };
-            if i == 0 {
-                for (m, p) in placed.iter_mut().zip(&r.placements) {
-                    *m = motion(p.x_axis(), p.y_axis(), p.z_axis(), p.origin());
-                }
-            }
-            let mut b = r.sweep.brep;
-            if closed {
-                let tol = b.tolerance();
-                match stitch_faces(k, &mut b, tol, None, false) {
-                    // A solid asked for has no free edge left; a sheet (an open profile, or one
-                    // not capped) keeps the profile's own ends free (#17828).
-                    Ok(s) if cap && s.lamina_edges != 0 => return Ok(Err(Error::NotSolid)),
-                    Ok(_) => b.refresh_cached_topology(),
-                    Err(e) => return Ok(Err(status(e))),
-                }
-            }
-            whole = Some(match whole {
-                None => b,
-                Some(outer) => match super::boolean::merged(k, outer, b, crate::BooleanOp::Subtract) {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Err(status(e))),
-                },
-            });
-        }
-        match whole {
-            Some(b) => finish(b, cap),
-            None => Ok(Err(Error::Argument)),
-        }
+    const CALL: &str = "smlib_sweep";
+    let placed = |(body, motions): (Body, [solidcore_ops::sweep::Affine; 3])| (body, motions.map(|a| Affine { m: a.m, t: a.t }));
+    let follows = frame == SweepFrame::Follow;
+    let frame = match frame {
+        SweepFrame::Follow => solidcore_ops::sweep::SweepFrame::Follow,
+        SweepFrame::Translate => solidcore_ops::sweep::SweepFrame::Translate,
+    };
+    let (curves, along) = (ops_curves(profile), ops_curves(path));
+    let open = super::call::ops_as(CALL, &[], sweep_error, || {
+        solidcore_ops::sweep::sweep_along_open_path(&curves, &along, frame, cap, solidcore_ops::Contract::Closed)
     })?;
-    Ok((body, placed))
+    if let Some(built) = open {
+        return Ok(placed(built));
+    }
+    // Round a closed loop of lines and arcs that turns with the path, solidcore-ops' sweep piece
+    // by piece builds each wall exactly, a plane along a line and a cylinder, cone or torus round
+    // an arc, where the curve sweep fits B-spline walls (tangency-labs/solidcraft#11224); it also
+    // closes a wall that shrinks to an edge, a profile reaching a corner arc's centre, which the
+    // curve sweep cannot. `None` for any other path. Where it refuses, the curve sweep is tried,
+    // and the exact sweep's refusal stands only where that refuses too.
+    let lines_and_arcs = follows && path.iter().all(|c| matches!(c, Profile::Line { .. } | Profile::Arc { .. }));
+    let exact = if lines_and_arcs {
+        super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::sweep_round_closed_path(&curves, &along, cap))
+    } else {
+        Ok(None)
+    };
+    match exact {
+        Ok(Some(built)) => Ok(placed(built)),
+        exact => {
+            let swept = super::call::ops_as(CALL, &[], sweep_error, || {
+                solidcore_ops::sweep::curve_sweep(&curves, &along, frame, cap, solidcore_ops::Contract::Closed)
+            });
+            match (swept, exact) {
+                (Ok(built), _) => Ok(placed(built)),
+                (Err(_), Err(refused)) => Err(refused),
+                (Err(e), Ok(_)) => Err(e),
+            }
+        }
+    }
 }
 
-/// `smlib_loft`: a skin through `sections` (`SmApiCreateSkinPrimitive`), `degree` across them.
-/// Two sections of lines whose sides are all flat are built as planar faces instead
-/// ([`planar_loft`]): the skin would make each side a B-spline surface, which nothing downstream
-/// takes for the plane it is (solidcraft#13331).
-pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<Body> {
+/// `smlib_loft`: a skin through `sections` (`SmApiCreateSkinPrimitive`), `degree` across them:
+/// solidcore's loft ([`solidcore_ops::sweep::loft_with`]), which builds two sections of lines whose
+/// sides are all flat as planar faces (the skin would make each side a B-spline surface, which
+/// nothing downstream takes for the plane it is, solidcraft#13331), and a side whose two lines
+/// are one (sections sharing an edge on their planes' common line, T-156) as no side.
+pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
-    let all: Vec<Profile> = sections.iter().flatten().cloned().collect();
-    making("smlib_loft", |k| {
-        let curves = match parse(k, &all) {
-            Ok(c) => c,
-            Err(e) => return Ok(Err(e)),
-        };
-        if sections.iter().any(|s| s.is_empty() || s.len() > MAX_CURVES) {
-            return Ok(Err(Error::Argument));
-        }
-        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        if let Some(planar) = planar_loft(k, &counts, &curves, cap)? {
-            return Ok(planar);
-        }
-        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-        match create_skin_primitive(k, &counts, &refs, degree as usize, cap) {
-            Ok(r) => finish(r.brep, cap),
-            Err(e) => Ok(Err(status(e))),
-        }
-    })
-}
-
-/// `planar_loft`: a loft of two sections of lines in equal number, each running round one loop,
-/// whose every side (a line of the first section and its partner in the second) is flat: the
-/// sides as planar faces on their 3D lines and, when `cap`, the sections as the caps, stitched
-/// (`CreatePlanarFaceWith3DCurves` and `StitchAndOrient`, as [`loft_to_point`] builds a pyramid).
-/// `None` for any other loft (more sections, a curved piece, a side whose four corners are not
-/// in one plane within 10⁻⁹ of the loft's size, or a side that shrinks to a line): the skin takes
-/// it. A side between parallel lines of different lengths (a tapered duct) is a planar trapezoid,
-/// which the skin would make a bilinear B-spline surface.
-fn planar_loft(k: &mut Kernel, counts: &[usize], curves: &[Curve], cap: bool) -> solidcore::Result<Option<Out<Brep>>> {
-    let &[n0, n1] = counts else { return Ok(None) };
-    if n0 != n1 || n0 < 3 || curves.len() != n0 + n1 || curves.iter().any(|c| !matches!(c.kind(), CurveKind::Line(_))) {
-        return Ok(None);
-    }
-    let (first, second) = curves.split_at(n0);
-    if !one_loop(k, first, 1e-6)? || !one_loop(k, second, 1e-6)? {
-        return Ok(None);
-    }
-    // Each section's corners: its lines' starts, in order.
-    let mut bottom = Vec::with_capacity(n0);
-    for c in first {
-        bottom.push(ends(k, c)?.0);
-    }
-    let mut top = Vec::with_capacity(n0);
-    for c in second {
-        top.push(ends(k, c)?.0);
-    }
-    let Some(&origin) = bottom.first() else { return Ok(None) };
-    let size = bottom.iter().chain(&top).map(|q| (*q - origin).length()).fold(0.0, f64::max);
-    if !(size > 0.0) {
-        return Ok(None);
-    }
-    // Every side flat: its fourth corner in the plane of the other three, and no side degenerate.
-    for i in 0..n0 {
-        let j = (i + 1) % n0;
-        let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (bottom.get(i), bottom.get(j), top.get(i), top.get(j)) else {
-            return Ok(None);
-        };
-        if (a1 - a0).length() <= 1e-9 * size || (b1 - b0).length() <= 1e-9 * size {
-            return Ok(None);
-        }
-        let normal = (a1 - a0).cross(b1 - a0);
-        if normal.length() <= 1e-12 * size * size || (b0 - a0).dot(normal).abs() > 1e-9 * size * normal.length() {
-            return Ok(None);
-        }
-    }
-    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    let region = b.infinite_region();
-    let tol = 1e-6;
-    let made = build_faces(&mut b, |b, fenv| -> Out<()> {
-        let mut face = |b: &mut Brep, fenv: &mut FaceBuildEnv<'_, '_>, pts: &[Point3]| -> Out<()> {
-            let mut edges = Vec::with_capacity(pts.len());
-            for (i, &p) in pts.iter().enumerate() {
-                let q = pts.get((i + 1) % pts.len()).copied().unwrap_or(p);
-                edges.push(Curve::from(called(Line::create_line_segment(3, p, q, None))?));
-            }
-            called(create_planar_face_with_3d_curves(k, b, region, &edges, tol, fenv)).map(|_| ())
-        };
-        if cap {
-            face(b, fenv, &bottom)?;
-            face(b, fenv, &top)?;
-        }
-        for i in 0..n0 {
-            let j = (i + 1) % n0;
-            let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (bottom.get(i), bottom.get(j), top.get(i), top.get(j)) else {
-                return Err(Error::Argument);
-            };
-            face(b, fenv, &[a0, a1, b1, b0])?;
-        }
-        Ok(())
-    });
-    if let Err(e) = made {
-        return Ok(Some(Err(e)));
-    }
-    if let Err(e) = stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()) {
-        return Ok(Some(Err(status(e))));
-    }
-    b.refresh_cached_topology();
-    finish(b, cap).map(Some)
+    let curves: Vec<Vec<solidcore_ops::sweep::Curve>> = sections.iter().map(|s| ops_curves(s)).collect();
+    super::call::ops_as("smlib_loft", &[], sweep_error, || solidcore_ops::sweep::loft_with(&curves, degree, cap, options))
 }
 
 /// `one_loop`: whether the curves, in order, run end to end round one closed loop (within `tol`).
@@ -933,23 +542,19 @@ fn one_loop(k: &Kernel, curves: &[Curve], tol: f64) -> solidcore::Result<bool> {
     Ok(matches!((first, prev), (Some(f), Some(p)) if (p - f).length() <= tol))
 }
 
-/// Each face's identity, for the face builders: their arena identity.
-pub(super) fn build_faces<T>(b: &mut Brep, f: impl FnOnce(&mut Brep, &mut FaceBuildEnv<'_, '_>) -> T) -> T {
-    let mut state = ArenaNotifyState::new(b);
-    let mut env = state.env(None);
-    let key_of = env.key_of;
-    let this_face = |f: FaceId| key_of(EntityRef::Face(f));
-    let mut marks = Marks::default();
-    let mut fenv = FaceBuildEnv { env: &mut env, marks: &mut marks, this_face: &this_face };
-    f(b, &mut fenv)
-}
-
 /// `smlib_loft_to_point`: the planar closed `section` lofted to `apex` (off its plane): the base,
 /// a triangle on each line and a ruled wall on each arc or spline
 /// ([`solidcore_ops::sweep::loft_to_point`]).
 pub(crate) fn loft_to_point(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
     let curves = ops_curves(section);
     super::call::ops_as("smlib_loft_to_point", &[], sweep_error, || solidcore_ops::sweep::loft_to_point(&curves, apex))
+}
+
+/// The planar closed `section` lofted to `apex` (off its plane) with a tangent tip, a dome: the
+/// base and one curved wall on each curve ([`solidcore_ops::sweep::loft_to_point_tangent`]).
+pub(crate) fn loft_to_point_tangent(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
+    let curves = ops_curves(section);
+    super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_tangent(&curves, apex))
 }
 
 /// The planar first section of `sections` lofted through the rest (stations) to `apex`: a loft
@@ -984,7 +589,7 @@ fn maps_ok(stations: &[Affine]) -> bool {
 fn placed(c: &BSplineCurve, s: &Affine) -> Out<Curve> {
     let can = called(c.canonical())?;
     if can.dim != 3 {
-        return Err(Error::Status(1001));
+        return Err(Error::Rejected { operation: "smlib_sweep_stations", reason: "the profile's curve is not three-dimensional" });
     }
     let m = &s.m;
     let points: Vec<Point3> = can
@@ -1046,8 +651,19 @@ pub(crate) fn sweep_stations(profile: &[Profile], stations: &[Affine], end: Ends
         }
         let degree = (stations.len() - 1).min(3);
         let refs: Vec<Option<&Curve>> = sections.iter().map(Some).collect();
-        let mut r = match create_skin_primitive(k, &counts, &refs, degree, end == Ends::Capped) {
-            Ok(r) => r.brep,
+        // A profile arc every station carries onto one cylinder (a twisted straight sweep's rim):
+        // its wall is made that exact cylinder once the skin is built and the wall proved on it
+        // ([`solidcore_ops::sweep::skin_with_round_walls`]).
+        let arcs: Vec<_> = profile
+            .iter()
+            .map(|c| match c {
+                Profile::Arc { center, axis, radius, .. } => Some((*center, *axis, *radius)),
+                _ => None,
+            })
+            .collect();
+        let maps: Vec<_> = stations.iter().map(|s| (s.m, s.t)).collect();
+        let mut r = match skin_with_round_walls(k, &counts, &refs, degree, end == Ends::Capped, &arcs, &maps) {
+            Ok(r) => r,
             Err(e) => return Ok(Err(status(e))),
         };
         if end == Ends::Joined {
@@ -1074,436 +690,11 @@ fn screw_ok(origin: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> bool {
         && (1e-6..1e3).contains(&tolerance)
 }
 
-/// `SMLIB_SCREW_MAX_STATIONS`: most spans of one screw sweep.
-const SCREW_MAX_STATIONS: f64 = 12000.0;
-
-/// `Screw`: the screw motion about the axis through `o` along the unit `k`, rising `pitch` per
-/// turn, the section carried by angle a (radians, right-handed about k) and first moved off the
-/// axis by offset(a) along `e` (the radial sweep: the unit direction from the axis into the
-/// profile's half-plane), offset(a) piecewise linear through (`angles`, `offsets`) and held
-/// beyond them. No offsets: none.
-struct Screw {
-    o: Point3,
-    k: Vec3,
-    e: Vec3,
-    pitch: f64,
-    angles: Vec<f64>,
-    offsets: Vec<f64>,
-}
-
-impl Screw {
-    fn turn(&self, v: Vec3, a: f64) -> Vec3 {
-        turned(v, self.k, a)
-    }
-
-    fn lift(&self, a: f64) -> f64 {
-        self.pitch * a / TAU
-    }
-
-    fn offset(&self, a: f64) -> f64 {
-        let (Some(&a0), Some(&o0), Some(&on)) = (self.angles.first(), self.offsets.first(), self.offsets.last()) else { return 0.0 };
-        if !(a > a0) {
-            return o0;
-        }
-        for i in 1..self.angles.len() {
-            let (Some(&ai), Some(&ap), Some(&oi), Some(&op)) =
-                (self.angles.get(i), self.angles.get(i - 1), self.offsets.get(i), self.offsets.get(i - 1))
-            else {
-                break;
-            };
-            if a <= ai {
-                return op + (oi - op) * (a - ap) / (ai - ap);
-            }
-        }
-        on
-    }
-
-    /// The move off the axis at angle a, before the turn.
-    fn shift(&self, a: f64) -> Vec3 {
-        if self.offsets.is_empty() { Vec3::new(0.0, 0.0, 0.0) } else { self.e * self.offset(a) }
-    }
-
-    /// Where p goes at angle a.
-    fn at(&self, p: Point3, a: f64) -> Point3 {
-        self.o + self.turn(p - self.o + self.shift(a), a) + self.k * self.lift(a)
-    }
-
-    /// How far p lies from the axis.
-    fn reach(&self, p: Point3) -> f64 {
-        let w = p - self.o;
-        (w - self.k * w.dot(self.k)).length()
-    }
-}
-
-/// `Stations`: n spans of h radians each, from t[0] to t[n]. Each span carries the profile round
-/// as an exact rational quadratic arc carries a point (its middle control point at the span's
-/// middle angle, out by 1 / cos(h / 2), weighted cos(h / 2)), and lifts it by the same rational
-/// quadratic of the lifts at the span's ends and middle.
-struct Stations {
-    t: Vec<f64>,
-    /// h / 2.
-    half: f64,
-}
-
-impl Stations {
-    fn new(from: f64, to: f64, n: usize) -> Stations {
-        let t = (0..=n).map(|i| if i == n { to } else { from + (to - from) * i as f64 / n as f64 }).collect();
-        Stations { t, half: 0.5 * (to - from) / n as f64 }
-    }
-
-    fn spans(&self) -> usize {
-        self.t.len() - 1
-    }
-
-    fn first(&self) -> f64 {
-        self.t.first().copied().unwrap_or(0.0)
-    }
-
-    fn last(&self) -> f64 {
-        self.t.last().copied().unwrap_or(0.0)
-    }
-
-    /// The knots across the stations: double inside (the arcs meet tangent), triple at the ends.
-    fn knots(&self) -> (Vec<f64>, Vec<usize>) {
-        let n = self.t.len();
-        (self.t.clone(), (0..n).map(|i| if i == 0 || i + 1 == n { 3 } else { 2 }).collect())
-    }
-
-    /// The weight of control point j (of 2 spans + 1) across the stations.
-    fn weight(&self, j: usize) -> f64 {
-        if j.is_multiple_of(2) { 1.0 } else { self.half.cos() }
-    }
-}
-
-/// `lift_error`: how far, in radians of turn, the rational quadratic lift of a span of
-/// half-angle `half` leads or lags the true lift, at most (about 0.008 h³).
-fn lift_error(half: f64) -> f64 {
-    let mut worst: f64 = 0.0;
-    for i in 0..=2048 {
-        let s = i as f64 / 2048.0;
-        let lift = half * s / (1.0 - (1.0 - s * s) * (1.0 - half.cos()) / 2.0);
-        worst = worst.max((lift - 2.0 * ((half / 2.0).tan() * s).atan()).abs());
-    }
-    worst
-}
-
-/// `offset_error`: how far, per unit change of offset across a span of half-angle `half`, the
-/// rational quadratic offset strays from the true offset turned with the profile, at most
-/// (about h / 8).
-fn offset_error(half: f64) -> f64 {
-    let (c, h) = (half.cos(), 2.0 * half);
-    let mut worst: f64 = 0.0;
-    for i in 0..=4096 {
-        let s = -1.0 + i as f64 / 2048.0;
-        let t = 0.5 * (s + 1.0);
-        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
-        let den = b0 + c * b1 + b2;
-        let (ax, ay) = (0.5 * (b2 - b0) * c / den, 0.5 * (b2 + b0) * half.sin() / den);
-        let phi = 2.0 * ((half / 2.0).tan() * s).atan();
-        worst = worst.max((ax - phi / h * phi.cos()).hypot(ay - phi / h * phi.sin()));
-    }
-    worst
-}
-
-/// `path`: the control points of p's path under the screw motion over `st` (2 spans + 1).
-fn screw_path(m: &Screw, p: Point3, st: &Stations) -> Vec<Point3> {
-    let w = p - m.o;
-    let axial = w.dot(m.k);
-    let radial = w - m.k * axial;
-    let mut d = Vec::with_capacity(2 * st.spans() + 1);
-    for (i, &ti) in st.t.iter().enumerate() {
-        d.push(m.at(p, ti));
-        if let Some(&tn) = st.t.get(i + 1) {
-            let mid = 0.5 * (ti + tn);
-            d.push(m.o + m.turn(radial + m.shift(mid), mid) * (1.0 / st.half.cos()) + m.k * (axial + m.lift(mid)));
-        }
-    }
-    d
-}
-
-/// `path_curve`: the path of p over `st` as a curve, exactly as the walls either side have it.
-fn path_curve(m: &Screw, p: Point3, st: &Stations) -> Out<Curve> {
-    let points = screw_path(m, p, st);
-    let weights: Vec<f64> = (0..points.len()).map(|j| st.weight(j)).collect();
-    let (knots, mult) = st.knots();
-    let data = CanonicalData {
-        dim: 3,
-        degree: 2,
-        control_points: &points,
-        form: BSplineCurveForm::Unspecified,
-        knot_multiplicities: &mult,
-        knots: &knots,
-        knot_type: KnotType::Unspecified,
-        weights: Some(&weights),
-        trim: None,
-    };
-    called(BSplineCurve::create_canonical(&data)).map(Curve::from)
-}
-
-/// `axial_radius`: the radius of the cylinder a profile line parallel to the axis sweeps (within
-/// a thousandth of `tolerance`, at least 1e-6 off it); 0 for any other curve.
-fn axial_radius(k: &Kernel, m: &Screw, c: &Curve, tolerance: f64) -> solidcore::Result<f64> {
-    if !matches!(c.kind(), CurveKind::Line(_)) {
-        return Ok(0.0);
-    }
-    let (a, b) = ends(k, c)?;
-    // How far a point of the line strays from the axis lies between the ends' and the nearest
-    // point's (the distance is convex along the line).
-    let (w, d) = (a - m.o, b - a);
-    let (wp, dp) = (w - m.k * w.dot(m.k), d - m.k * d.dot(m.k));
-    let t = if dp.dot(dp) > 0.0 { (-wp.dot(dp) / dp.dot(dp)).clamp(0.0, 1.0) } else { 0.0 };
-    let (ra, rb, nearest) = (m.reach(a), m.reach(b), (wp + dp * t).length());
-    let (far, near) = (ra.max(rb), nearest.min(ra.min(rb)));
-    Ok(if near >= 1e-6 && far - near <= 1e-3 * tolerance { 0.5 * (ra + rb) } else { 0.0 })
-}
-
-/// `cylinder_piece`: the piece of the cylinder of `radius` the profile line from `a` to `b`
-/// sweeps over `st`: an exact cylinder about the axis, bounded by the line placed at both ends of
-/// the piece and its ends' paths (`CreateFacesWithCurves`). The cylinder's own turn starts a
-/// quarter turn before the piece and its height runs past it.
-fn cylinder_piece(k: &mut Kernel, b: &mut Brep, m: &Screw, a: Point3, e: Point3, radius: f64, st: &Stations) -> solidcore::Result<Out<()>> {
-    let (a0, a1) = (st.first(), st.last());
-    let w = a - m.o;
-    let r = w - m.k * w.dot(m.k);
-    let r = r * (1.0 / r.length());
-    let x = m.turn(r, a0 - 0.25 * TAU);
-    let y = m.k.cross(x);
-    let (za, zb) = ((a - m.o).dot(m.k), (e - m.o).dot(m.k));
-    let z0 = za.min(zb) + m.lift(a0).min(m.lift(a1));
-    let z1 = za.max(zb) + m.lift(a0).max(m.lift(a1));
-    let margin = 0.25 * (z1 - z0) + 1e-3;
-    let base = m.o + m.k * (z0 - margin);
-    let cylinder = Cone::new_cylinder_bounded(base, x, y, radius, 0.0, 360.0, z1 - z0 + 2.0 * margin, false, false, false);
-    let edge = |at: f64| called(Line::create_line_segment(3, m.at(a, at), m.at(e, at), None)).map(Curve::from);
-    let lp = || -> Out<Vec<Curve>> { Ok(vec![edge(a0)?, path_curve(m, e, st)?, edge(a1)?, path_curve(m, a, st)?]) };
-    let curves = match lp() {
-        Ok(c) => c,
-        Err(err) => return Ok(Err(err)),
-    };
-    let orient = [OrientType::Same, OrientType::Same, OrientType::Opposite, OrientType::Opposite];
-    let region = b.infinite_region();
-    let made = build_faces(b, |b, fenv| {
-        create_faces_with_curves(k, b, region, &[4], Some(curves.into_iter().map(Some).collect()), &orient, Some(Surface::from(cylinder)), fenv)
-    });
-    Ok(match made {
-        Ok(f) if f.faces.len() == 1 => Ok(()),
-        Ok(_) => Err(Error::Status(1001)),
-        Err(err) => Err(status(err)),
-    })
-}
-
-/// `screw_wall`: the wall one profile curve sweeps over consecutive station pieces: across the
-/// curve its NURBS, across the turns each control point's path. Cylinder seams split the pieces,
-/// not this wall: join their existing nets at the shared endpoint, without refitting the spans.
-fn screw_wall(m: &Screw, c: &CurveCanonical, pieces: &[Stations]) -> Out<Surface> {
-    let across = 2 * pieces.iter().map(Stations::spans).sum::<usize>() + 1;
-    let mut net = Vec::with_capacity(c.control_points.len() * across);
-    let mut weights = Vec::with_capacity(net.capacity());
-    for (l, &p) in c.control_points.iter().enumerate() {
-        let w = c.weights.get(l).copied().unwrap_or(1.0);
-        for (i, st) in pieces.iter().enumerate() {
-            for (j, q) in screw_path(m, p, st).into_iter().enumerate().skip(usize::from(i > 0)) {
-                net.push(q);
-                weights.push(w * st.weight(j));
-            }
-        }
-    }
-    let vknots: Vec<f64> = pieces.iter().enumerate().flat_map(|(i, st)| st.t.iter().copied().skip(usize::from(i > 0))).collect();
-    let mut vmult = vec![2; vknots.len()];
-    if let Some(first) = vmult.first_mut() {
-        *first = 3;
-    }
-    if let Some(last) = vmult.last_mut() {
-        *last = 3;
-    }
-    let data = CanonicalSurfaceData {
-        u_degree: c.degree,
-        v_degree: 2,
-        control_points: &net,
-        form: BSplineSurfaceForm::Unspecified,
-        u_multiplicities: &c.knot_multiplicities,
-        v_multiplicities: &vmult,
-        u_knots: &c.knots,
-        v_knots: &vknots,
-        knot_type: KnotType::Unspecified,
-        weights: Some(&weights),
-        uv_domain: None,
-    };
-    called(BSplineSurface::create_canonical(&data)).map(Surface::from)
-}
-
-/// The profile curve `c` carried by the screw motion's placement at angle `a` (`Copy`, then
-/// `Transform`): a rigid motion, so a line stays a line and an arc an arc.
-fn screw_placed(m: &Screw, c: &Profile, a: f64) -> Profile {
-    let p = |q: [f64; 3]| {
-        let r = m.at(v3(q), a);
-        [r.x, r.y, r.z]
-    };
-    let d = |q: [f64; 3]| {
-        let r = m.turn(v3(q), a);
-        [r.x, r.y, r.z]
-    };
-    match c {
-        Profile::Line { start, end } => Profile::Line { start: p(*start), end: p(*end) },
-        Profile::Arc { center, axis, reference, radius, start, end } => {
-            Profile::Arc { center: p(*center), axis: d(*axis), reference: d(*reference), radius: *radius, start: *start, end: *end }
-        }
-        Profile::Nurbs { degree, points, knots } => Profile::Nurbs {
-            degree: *degree,
-            points: points
-                .iter()
-                .map(|q| {
-                    let r = p([q[0], q[1], q[2]]);
-                    [r[0], r[1], r[2], q[3]]
-                })
-                .collect(),
-            knots: knots.clone(),
-        },
-    }
-}
-
-/// `screw_sweep` (smlib_sweeps.cpp): the profile's walls built from the screw motion itself, span
-/// by span (SM_API's curve sweep carries the profile on its own frame, which along a helix turns
-/// it away from the screw motion), lines parallel to the axis as exact cylinder pieces, the caps
-/// where the motion starts and ends, all stitched and oriented.
-fn screw(k: &mut Kernel, profile: &[Profile], mut m: Screw, turns: f64, tolerance: f64, join_spline_walls: bool) -> solidcore::Result<Out<Brep>> {
-    let curves = match parse(k, profile) {
-        Ok(c) => c,
-        Err(e) => return Ok(Err(e)),
-    };
-    let mut walls = Vec::with_capacity(curves.len());
-    let (mut reach, mut farthest) = (0.0, Vec3::new(0.0, 0.0, 0.0));
-    for c in &curves {
-        let Some(b) = bspline(c)? else { return Ok(Err(Error::Status(1001))) };
-        let can = b.canonical()?;
-        if can.dim != 3 {
-            return Ok(Err(Error::Status(1001)));
-        }
-        for &p in &can.control_points {
-            let v = p - m.o;
-            let v = v - m.k * v.dot(m.k);
-            if v.length() > reach {
-                reach = v.length();
-                farthest = v;
-            }
-        }
-        walls.push(can);
-    }
-    if !(reach > 1e-6) {
-        return Ok(Err(Error::Argument));
-    }
-    // An offset moves the profile within its half-plane: every control point must lie in the one
-    // the farthest of them spans with the axis, and stay off the axis moved.
-    if !m.offsets.is_empty() {
-        let mut nearest = reach;
-        m.e = farthest * (1.0 / reach);
-        for p in walls.iter().flat_map(|w| &w.control_points) {
-            let v = *p - m.o;
-            let v = v - m.k * v.dot(m.k);
-            let along = v.dot(m.e);
-            if !((v - m.e * along).length() <= 1e-9 * (1.0 + reach) && along >= -1e-9 * (1.0 + reach)) {
-                return Ok(Err(Error::Argument));
-            }
-            nearest = nearest.min(along);
-        }
-        if m.offsets.iter().any(|d| !(nearest + d > 1e-6)) {
-            return Ok(Err(Error::Argument));
-        }
-    }
-    // Walls of lines parallel to the axis are exact cylinders, which cannot turn on themselves:
-    // their faces come in pieces of half a turn (the last up to an eighth longer). All walls use
-    // these stations so their shared boundary curves agree, but spline walls keep one face.
-    let mut radius = Vec::with_capacity(curves.len());
-    for c in &curves {
-        radius.push(axial_radius(k, &m, c, tolerance)?);
-    }
-    let cylinders = radius.iter().any(|&r| r > 0.0);
-    // The offset changes slope only at its own angles: they bound pieces too, and a half turn
-    // within a sixteenth of a turn of one is left out.
-    let total = TAU * turns;
-    let mut breaks = vec![0.0];
-    breaks.extend(m.angles.iter().copied().filter(|&a| a > 0.0 && a < total));
-    let mut half = 0.5 * TAU;
-    while cylinders && half < total - TAU / 16.0 {
-        if !m.angles.iter().any(|a| (a - half).abs() < TAU / 16.0) {
-            breaks.push(half);
-        }
-        half += 0.5 * TAU;
-    }
-    breaks.push(total);
-    breaks.sort_by(f64::total_cmp);
-    let rise = m.pitch.abs() / TAU;
-    let mut h = (TAU / 8.0).min((tolerance / (0.008 * rise)).cbrt());
-    // (bounded: a span this narrow would need more than SMLIB_SCREW_MAX_STATIONS)
-    let mut guard = 0;
-    while rise * lift_error(0.5 * h) > tolerance && guard < 10_000 {
-        h *= 0.99;
-        guard += 1;
-    }
-    let mut pieces = Vec::with_capacity(breaks.len());
-    let mut spans = 0.0;
-    for pair in breaks.windows(2) {
-        let &[from, to] = pair else { continue };
-        // Where the offset changes, its spans are narrower still.
-        let rate = (m.offset(to) - m.offset(from)).abs() / (to - from);
-        let mut piece = h;
-        while rise * lift_error(0.5 * piece) + rate * piece * offset_error(0.5 * piece) > tolerance && piece > 1e-4 {
-            piece *= 0.99;
-        }
-        let n = ((to - from) / piece).ceil();
-        spans += n;
-        if !(spans <= SCREW_MAX_STATIONS) || !(n >= 1.0) {
-            return Ok(Err(Error::Argument));
-        }
-        pieces.push(Stations::new(from, to, n as usize));
-    }
-    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    // A radial law's knots can change the wall's tangent, so retain those face boundaries. Half
-    // turns are only cylinder seams: join the other walls' spans when explicitly requested.
-    for group in pieces.chunk_by(|a, _| join_spline_walls && !m.angles.contains(&a.last())) {
-        for (i, (c, wall)) in curves.iter().zip(&walls).enumerate() {
-            let r = radius.get(i).copied().unwrap_or(0.0);
-            let (Some(first), Some(last)) = (group.first(), group.last()) else { continue };
-            if r > 0.0 && m.offset(first.first()) == m.offset(last.last()) {
-                let (a, e) = ends(k, c)?;
-                for st in group {
-                    if let Err(err) = cylinder_piece(k, &mut b, &m, a, e, r + m.offset(st.first()), st)? {
-                        return Ok(Err(err));
-                    }
-                }
-                continue;
-            }
-            let surface = match screw_wall(&m, wall, group) {
-                Ok(s) => s,
-                Err(err) => return Ok(Err(err)),
-            };
-            let domain = surface.natural_uv_domain_with_nurb(k)?;
-            if let Err(err) = build_faces(&mut b, |b, fenv| create_face_from_surface(k, b, Some(surface), &domain, fenv)) {
-                return Ok(Err(status(err)));
-            }
-        }
-    }
-    // The caps: the profile where the motion starts and where it ends, placed exactly.
-    for a in [0.0, total] {
-        let placed: Vec<Profile> = profile.iter().map(|c| screw_placed(&m, c, a)).collect();
-        let cap = match parse(k, &placed) {
-            Ok(c) => c,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (region, tol) = (b.infinite_region(), b.tolerance());
-        if let Err(err) = build_faces(&mut b, |b, fenv| create_planar_faces_with_3d_curves(k, b, region, &cap, tol, fenv)) {
-            return Ok(Err(status(err)));
-        }
-    }
-    if let Err(e) = stitch_and_orient(k, &mut b, &StitchAndOrientOptions::default()) {
-        return Ok(Err(status(e)));
-    }
-    b.refresh_cached_topology();
-    finish(b, true)
-}
-
 /// `smlib_screw_sweep` and `smlib_screw_sweep_radial` (`law`: the radial offset law, as
-/// (turn, offset) pairs).
+/// (turn, offset) pairs): solidcore-ops' screw sweep ([`solidcore_ops::sweep::screw_sweep_with`]),
+/// its B-spline walls one face across the half turns with `join_spline_walls`
+/// ([`solidcore_ops::sweep::ScrewWalls::Joined`]), else a face per piece. The capi's checks run
+/// first, as before.
 pub(crate) fn screw_sweep(
     profile: &[Profile],
     origin: [f64; 3],
@@ -1514,6 +705,21 @@ pub(crate) fn screw_sweep(
     tolerance: f64,
     join_spline_walls: bool,
 ) -> Result<Body> {
+    screw_sweep_faces(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls).map(|(body, _)| body)
+}
+
+/// [`screw_sweep`] with the profile curve each face of the body comes from (see
+/// [`solidcore_ops::sweep::screw_sweep_faces_with`]).
+pub(crate) fn screw_sweep_faces(
+    profile: &[Profile],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    law: Option<&[(f64, f64)]>,
+    tolerance: f64,
+    join_spline_walls: bool,
+) -> Result<(Body, Vec<Option<usize>>)> {
     if !screw_ok(origin, pitch, turns, tolerance) {
         return Err(Error::Argument);
     }
@@ -1528,25 +734,32 @@ pub(crate) fn screw_sweep(
             }
         }
     }
+    if unit(axis).is_none() {
+        return Err(Error::Argument);
+    }
     let call = if law.is_some() { "smlib_screw_sweep_radial" } else { "smlib_screw_sweep" };
-    making(call, |k| {
-        let Some(axis) = unit(axis) else { return Ok(Err(Error::Argument)) };
-        let law = law.unwrap_or_default();
-        let m = Screw {
-            o: v3(origin),
-            k: axis,
-            e: Vec3::new(0.0, 0.0, 0.0),
-            pitch,
-            angles: law.iter().map(|(t, _)| TAU * t).collect(),
-            offsets: law.iter().map(|(_, o)| *o).collect(),
-        };
-        screw(k, profile, m, turns, tolerance, join_spline_walls)
-    })
+    let curves = ops_curves(profile);
+    let walls = if join_spline_walls { solidcore_ops::sweep::ScrewWalls::Joined } else { solidcore_ops::sweep::ScrewWalls::Pieces };
+    let options = solidcore_ops::sweep::ScrewSweepOptions { law, tolerance, walls };
+    super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
+}
+
+/// Whether `profile` lies in one half-plane through the axis: the screw sweep's own section test
+/// ([`solidcore_ops::sweep::screw_section_holds_axis`]).
+pub(crate) fn screw_section_holds_axis(profile: &[Profile], origin: [f64; 3], axis: [f64; 3]) -> Result<bool> {
+    let curves = ops_curves(profile);
+    super::call::ops_as("screw_section_holds_axis", &[], sweep_error, || solidcore_ops::sweep::screw_section_holds_axis(&curves, origin, axis))
 }
 
 /// The pick tolerance and the curve tolerance of `smlib_project_curves` and `smlib_face_section`.
 fn tolerances_ok(pick: f64, tolerance: f64) -> bool {
     pick.is_finite() && pick > 0.0 && pick < 1e6 && tolerance.is_finite() && (1e-9..1e3).contains(&tolerance)
+}
+
+/// Whether `v` is longer than 1e-12, as the capi's `unit` takes a direction (the kernel's
+/// distance from the origin, [`solidcore_ops::point_distance`]).
+fn longer_than_1e_12(v: [f64; 3]) -> bool {
+    solidcore_ops::point_distance([0.0; 3], v).is_ok_and(|d| d.value > 1e-12)
 }
 
 /// The face of `body` nearest `point` within `tolerance` (`smlib_pick::pick_faces` of one
@@ -1592,8 +805,9 @@ pub(crate) fn project_curves(
     if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
         return Err(Error::Argument);
     }
-    // a direction of no length is the capi's argument refusal, before any face is picked
-    if solidcore_ops::unit_direction(direction).is_none() {
+    // a direction of no length (not longer than 1e-12) or no curves is the capi's argument
+    // refusal, before any face is picked
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_project_curves";
@@ -1603,6 +817,95 @@ pub(crate) fn project_curves(
         solidcore_ops::sweep::project_curves(body, &order, face, &given, direction, tolerance)
     })?;
     Ok(from_ops(made))
+}
+
+/// The path `curves` dropped square onto the surface of the face nearest `face_point`
+/// ([`solidcore_ops::sweep::drop_path`]: each point to its foot, over the face's
+/// parameter box, checked against the feet of points along it), as NURBS with their intervals;
+/// none landing is [`Error::Empty`].
+pub(crate) fn drop_path(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    tolerance: f64,
+) -> Result<crate::sweeps::DroppedPath> {
+    use crate::sweeps::DroppedPath as Made;
+    use solidcore_ops::sweep::{DroppedPath, drop_path};
+    if !face_point.iter().all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_drop_path";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    Ok(match super::call::ops_as(CALL, &[("brep", body)], sweep_error, || drop_path(body, &order, face, &given, tolerance))? {
+        DroppedPath::Whole(made) => Made::Whole(from_ops(made)),
+        DroppedPath::RunsOff => Made::RunsOff,
+        _ => Made::Incomplete,
+    })
+}
+
+/// `smlib_project_curves_with_turns`: [`project_curves`], each curve with the parameters where it
+/// turns back at the outline of the face's surface seen along `direction`
+/// ([`solidcore_ops::sweep::project_curves_with_turns`]).
+pub(crate) fn project_curves_with_turns(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Profile, [f64; 2], Vec<f64>)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_with_turns";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_with_turns(body, &order, face, &given, direction, tolerance)
+    })?;
+    let (curves, turns): (Vec<_>, Vec<_>) = made.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
+    Ok(from_ops(curves).into_iter().zip(turns).map(|((c, interval), turns)| (c, interval, turns)).collect())
+}
+
+/// `smlib_project_curves_past_face`: [`project_curves`] with each piece on the face continued
+/// past the face's edges on its surface extended ([`solidcore_ops::sweep::project_curves_past_face`]):
+/// per piece, the face's curves, the continuation (`None` where there is none) and whether it was
+/// cut short of the source's end. None on the face is [`Error::Empty`].
+pub(crate) fn project_curves_past_face(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Vec<(Profile, [f64; 2])>, Option<(Profile, [f64; 2])>, bool)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_past_face";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_past_face(body, &order, face, &given, direction, tolerance)
+    })?;
+    Ok(made
+        .into_iter()
+        .map(|p| {
+            let whole = p.whole.map(|w| from_ops(vec![w])).and_then(|mut w| w.pop());
+            (from_ops(p.on_face), whole, p.cut)
+        })
+        .collect())
 }
 
 /// `smlib_face_section`: the section of the face nearest `face_point` by the plane through
@@ -1619,8 +922,9 @@ pub(crate) fn face_section(
     if !face_point.iter().chain(&plane_point).chain(&plane_normal).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
         return Err(Error::Argument);
     }
-    // a plane normal of no length is the capi's argument refusal, before any face is picked
-    if solidcore_ops::unit_direction(plane_normal).is_none() {
+    // a plane normal of no length (not longer than 1e-12) is the capi's argument refusal,
+    // before any face is picked
+    if !longer_than_1e_12(plane_normal) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_face_section";

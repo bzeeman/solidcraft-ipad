@@ -113,12 +113,20 @@ pub const SETTLE_AFTER_SECONDS: f64 = 0.25;
 /// How far a reading may wander, in calibrated units, and still count as not changing.
 pub const SETTLE_WANDER: i16 = 3;
 
-/// Drops readings that have stopped changing close to the dead zone: a hand leaning on the cap
-/// pushes it a little and holds it there, which shouldn't creep the view, while a push meant to
-/// move it keeps changing or goes further. Past [`SETTLE_SHARE`] a steady reading is a held push
-/// and stays. Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`]
-/// device once a frame: a trackball's slow roll is a steady reading that is meant, and a device
-/// without a calibration is read as it reports.
+/// Drops a reading that has stopped changing close to the dead zone on every axis: a hand leaning
+/// on the cap, or a cap that sprang back a little off its rest, pushes it a little and holds it
+/// there, which shouldn't creep the view, while a push meant to move it keeps changing or goes
+/// further. Past [`SETTLE_SHARE`] a steady reading is a held push and stays.
+///
+/// The cap is one thing: while any axis is in use (past the band, or still changing), every axis
+/// is kept, however small and steady, so a gentle pan held through a turn keeps panning and a
+/// gentle turn held through a pan keeps turning (#32226). Only when all six are quiet does the
+/// reading drop to rest, within [`SETTLE_AFTER_SECONDS`]: a brief, slight drift once the hand is
+/// off, quickly corrected, is the price of never cutting a motion that is meant.
+///
+/// Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`] device
+/// once a frame: a trackball's slow roll is a steady reading that is meant, and a device without a
+/// calibration is read as it reports.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Settle {
     last: [i16; 6],
@@ -139,28 +147,15 @@ impl Settle {
             }
         }
         let band_sq = i64::from(band) * i64::from(band);
-        let trans_sq: i64 = reading[0..3].iter().map(|&v| i64::from(v) * i64::from(v)).sum();
-        let rot_sq: i64 = reading[3..6].iter().map(|&v| i64::from(v) * i64::from(v)).sum();
-
-        // Evaluate translation (0..3) and rotation (3..6) activity independently so multi-axis
-        // motion in one group stays fluid without single-axis locking (#20256, #14273), while a
-        // quiet or leaning companion group still settles cleanly.
-        let trans_active = reading[0..3]
-            .iter()
-            .enumerate()
-            .any(|(axis, &value)| value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS))
-            || trans_sq > band_sq;
-
-        let rot_active = reading[3..6].iter().enumerate().any(|(offset, &value)| {
-            let axis = 3 + offset;
-            value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS)
-        }) || rot_sq > band_sq;
-
-        std::array::from_fn(|axis| {
-            let value = reading[axis];
-            let active = if axis < 3 { trans_active } else { rot_active };
-            if !active && i32::from(value).abs() <= band && self.steady[axis] >= SETTLE_AFTER_SECONDS { 0 } else { value }
-        })
+        let square = |values: &[i16]| values.iter().map(|&v| i64::from(v) * i64::from(v)).sum::<i64>();
+        // In use: an axis past the band or still changing, or a push past the band spread over a
+        // group's axes (a diagonal of two small values). Translation and rotation are measured
+        // apart, as their units are, but either keeps the whole reading (#32226).
+        let axis_active =
+            reading.iter().zip(self.steady).any(|(&value, steady)| value != 0 && (i32::from(value).abs() > band || steady < SETTLE_AFTER_SECONDS));
+        let active = axis_active || square(&reading[0..3]) > band_sq || square(&reading[3..6]) > band_sq;
+        // Not in use: every axis that isn't 0 is within the band and has stayed put, so all drop.
+        if active { reading } else { [0; 6] }
     }
 }
 
@@ -360,7 +355,21 @@ impl Recording {
     /// How far raw axis `source` went from `rest` with a hand on the cap: the [`TOUCH_PERCENTILE`]th
     /// of its distances, so the jolt of a few frames doesn't count; 0 without readings.
     fn touch_wander(&self, source: usize, rest: f64) -> f64 {
-        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| (f64::from(value) - rest).abs()).collect();
+        self.touch_percentile(source, |value| (value - rest).abs())
+    }
+
+    /// How far raw axis `source` went below and above `rest` with a hand on the cap: each way the
+    /// [`TOUCH_PERCENTILE`]th of its distances that way, a reading on the other side counting as
+    /// none. A hand leaning one way then doesn't hide a push the other way, which can be shorter
+    /// than the lean on a device that goes further one way; 0 without readings.
+    fn touch_range(&self, source: usize, rest: f64) -> [f64; 2] {
+        [self.touch_percentile(source, |value| (rest - value).max(0.0)), self.touch_percentile(source, |value| (value - rest).max(0.0))]
+    }
+
+    /// The [`TOUCH_PERCENTILE`]th of `distance` over raw axis `source`'s readings with a hand on
+    /// the cap; 0 without readings.
+    fn touch_percentile(&self, source: usize, distance: impl Fn(f64) -> f64) -> f64 {
+        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| distance(f64::from(value))).collect();
         away.sort_by(f64::total_cmp);
         let index = (away.len() as f64 * TOUCH_PERCENTILE).ceil() as usize;
         index.checked_sub(1).and_then(|index| away.get(index)).copied().unwrap_or(0.0)
@@ -531,6 +540,9 @@ const MAX_TOUCH_READINGS: usize = 10_000;
 pub const MAX_TOUCH_SHARE: f64 = 0.25;
 /// Seconds the cap has to be held out in a step's direction before letting go finishes it.
 pub const HOLD_SECONDS: f64 = 0.4;
+/// Seconds after a cap's step is done during which the next step doesn't count a push yet: time to
+/// see which motion comes next (#32862).
+pub const PAUSE_SECONDS: f64 = 1.0;
 /// Seconds the reading has to stay steady, back close to rest, to count as let go even outside the
 /// rest wander: the cap stopped short of rest, as a drifting stick does, or spacenavd with a
 /// relative-axis device (#2778). Back close to rest means the axis that went furthest this step is
@@ -580,12 +592,13 @@ pub enum Stage {
 /// The guided calibration: it records the cap at rest, then each of [`STEPS`] in turn, and moves
 /// on by itself, so the user's hand stays on the cap. A step is done once the cap has been held
 /// out for [`HOLD_SECONDS`] in one go and let go. Before calibration nothing says how far a raw
-/// axis goes, so "held out" only means some raw axis is at least twice as far from rest as it
-/// wandered at rest, each axis measured against its own wander: the least [`Recording::solve`]
-/// accepts. So whatever the solver would accept can be recorded, a noisy axis doesn't hold up a
-/// quiet one, and the solver judges whether each direction went far enough. "Let go" means every
-/// raw axis is back within its rest wander, or the reading has gone steady close to rest
-/// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]).
+/// axis goes. A push must move at least one axis beyond what a hand resting on the cap did,
+/// and at least twice as far from rest as that axis wandered with hands off. A noisy axis
+/// doesn't hold up a quiet one. "Let go" means every axis is back within its rest or touch
+/// wander, or the reading has gone steady close to rest
+/// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]). The next step then waits [`PAUSE_SECONDS`] before a
+/// push counts, so the last motion made once more isn't taken for the next one. A push still held
+/// when the pause ends counts from there.
 ///
 /// A trackball can't be held out: its reading is a speed, back at rest whenever the ball stops,
 /// between strokes and between the clicks of a scroll ring. So for a [`Kind::Trackball`] a step
@@ -597,6 +610,9 @@ pub struct Wizard {
     stage: Stage,
     kind: Kind,
     recording: Recording,
+    /// How far below and above rest a resting hand moved each raw axis. Zero for a trackball,
+    /// which skips Touch.
+    touch_range: [[f64; 2]; 6],
     /// Seconds spent in the current stage: at rest, or held out.
     seconds: f64,
     /// The dead zone the user set while calibrating, which the result carries.
@@ -610,6 +626,10 @@ pub struct Wizard {
     reach: [f64; 6],
     /// The readings the previous step settled on: while a reading stays within their spread, nobody has touched the cap.
     settled: Option<Samples>,
+    /// Seconds left before a push counts in this step ([`PAUSE_SECONDS`]).
+    pause: f64,
+    /// Whether the cap was pushed during that pause.
+    early: bool,
     /// How often this step was let go too soon.
     restarts: u32,
     /// What the device has done that the kind picked doesn't: a cap let go too soon again and
@@ -629,6 +649,7 @@ impl Default for Wizard {
             stage: Stage::Rest,
             kind: Kind::default(),
             recording: Recording::default(),
+            touch_range: [[0.0; 2]; 6],
             seconds: 0.0,
             dead_zone_share: 0.0,
             run: Samples::default(),
@@ -636,6 +657,8 @@ impl Default for Wizard {
             peaks: [0.0; 6],
             reach: [0.0; 6],
             settled: None,
+            pause: 0.0,
+            early: false,
             restarts: 0,
             dropped: false,
             held: false,
@@ -715,6 +738,11 @@ impl Wizard {
         }
     }
 
+    /// Whether the current step doesn't count a push yet ([`PAUSE_SECONDS`]), so the window can say so.
+    pub fn pausing(&self) -> bool {
+        matches!(self.stage, Stage::Step(_)) && self.pause > 0.0
+    }
+
     /// How far through the current stage, 0..=1: the time at rest, or held out.
     pub fn progress(&self) -> f64 {
         match self.stage {
@@ -777,11 +805,18 @@ impl Wizard {
                 }
                 self.seconds += seconds;
                 if self.seconds >= TOUCH_SECONDS {
+                    // Compute the same percentile as the dead zone once, not on every reading.
+                    self.touch_range = std::array::from_fn(|r| {
+                        let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+                        self.recording.touch_range(r, rest)
+                    });
                     let first = self.next_step(0);
                     self.enter(first);
                 }
             }
             Stage::Step(index) => {
+                let pausing = self.pause > 0.0;
+                self.pause = (self.pause - seconds).max(0.0);
                 // Still where the last step settled: the cap hasn't been touched yet. Deliberately
                 // skips the peak and hold bookkeeping; a device that rests exactly there reads as
                 // untouched until it moves, which is what it is.
@@ -795,8 +830,8 @@ impl Wizard {
                     return;
                 }
                 self.settled = None;
-                let away = self.away(raw);
                 let offsets = self.offsets(raw);
+                let away = self.away(offsets);
                 for ((peak, reach), offset) in self.peaks.iter_mut().zip(&mut self.reach).zip(offsets) {
                     *peak = peak.max(offset);
                     *reach = reach.max(offset);
@@ -832,6 +867,7 @@ impl Wizard {
                         let next = self.next_step(index + 1);
                         self.enter(next);
                         self.settled = Some(settled);
+                        self.pause = PAUSE_SECONDS;
                     } else if self.seconds > 0.0 {
                         // Let go too soon: the hold starts over, and only a whole one is kept.
                         self.recording.clear_step(index);
@@ -839,10 +875,20 @@ impl Wizard {
                         self.settled = Some(settled);
                         self.restarts += 1;
                         self.dropped |= self.restarts >= RESTARTS_FOR_TRACKBALL;
+                    } else if self.early {
+                        // Pushed and let go before the step listened: forgotten, and the pause runs on.
+                        let pause = self.pause;
+                        self.enter(Stage::Step(index));
+                        self.settled = Some(settled);
+                        self.pause = pause;
                     }
                 } else if away >= 1.0 && !settling {
-                    self.recording.step(index, raw);
-                    self.seconds += seconds;
+                    if pausing {
+                        self.early = true;
+                    } else {
+                        self.recording.step(index, raw);
+                        self.seconds += seconds;
+                    }
                 }
             }
             Stage::Done => {}
@@ -902,6 +948,7 @@ impl Wizard {
         }
         self.stage = stage;
         self.seconds = 0.0;
+        (self.pause, self.early) = (0.0, false);
         self.peaks = [0.0; 6];
         // A new stage's steadiness starts with its own readings.
         (self.run, self.steady) = (Samples::default(), 0.0);
@@ -940,9 +987,17 @@ impl Wizard {
         }
     }
 
-    /// How far each raw axis is from rest, in raw units.
+    /// A resting hand counts as rest for the hold and the peak used to detect release (#32862):
+    /// a reading no further from rest than the hand went that way during Touch. The other way
+    /// stays a push, so a lean towards the long side of a device that goes further one way
+    /// doesn't swallow the whole of its short side.
     fn offsets(&self, raw: [i16; 6]) -> [f64; 6] {
-        std::array::from_fn(|r| (f64::from(raw[r]) - self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest)).abs())
+        std::array::from_fn(|r| {
+            let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+            let offset = f64::from(raw[r]) - rest;
+            let [below, above] = self.touch_range[r];
+            if (-below..=above).contains(&offset) { 0.0 } else { offset.abs() }
+        })
     }
 
     /// How far apart raw axis `r`'s readings may be and still be one position: its noise's whole
@@ -963,12 +1018,13 @@ impl Wizard {
     /// How far the reading is from rest, on the raw axis furthest out, as a share of what counts as
     /// held out for that axis (twice its rest wander, at least one unit): 1 or more is held out,
     /// half or less is back within its wander.
-    fn away(&self, raw: [i16; 6]) -> f64 {
-        raw.iter()
+    fn away(&self, offsets: [f64; 6]) -> f64 {
+        offsets
+            .into_iter()
             .enumerate()
-            .map(|(r, &value)| {
-                let (rest, wander) = self.recording.rest.rest_and_wander(r).unwrap_or((0.0, 0.0));
-                (f64::from(value) - rest).abs() / (2.0 * wander).max(1.0)
+            .map(|(r, offset)| {
+                let wander = self.recording.rest.rest_and_wander(r).map_or(0.0, |(_, wander)| wander);
+                offset / (2.0 * wander).max(1.0)
             })
             .fold(0.0, f64::max)
     }
@@ -1136,7 +1192,7 @@ mod tests {
         rest_then(&mut wizard);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.result().unwrap().unwrap().dead_zone_share, 0.15);
         wizard.set_dead_zone_share(f32::NAN);
@@ -1211,11 +1267,91 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
             assert_eq!(wizard.progress(), 1.0);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Done);
         let calibration = wizard.result().unwrap().unwrap();
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed));
+    }
+
+    /// #32862: the same push repeated before the next motion was read counted for that motion.
+    #[test]
+    fn a_push_repeated_right_after_a_step_doesnt_count_for_the_next_one() {
+        let mut wizard = Wizard::default();
+        rest_then(&mut wizard);
+        hold(&mut wizard, PRO[0], 0.5);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        assert!(wizard.pausing());
+        hold(&mut wizard, PRO[0], 0.5);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        assert_eq!(wizard.progress(), 0.0);
+        assert!(!wizard.recording.has_step(1));
+        assert!(wizard.pausing(), "a push during the pause doesn't end it");
+        hold(&mut wizard, STILL[0], PAUSE_SECONDS);
+        assert!(!wizard.pausing());
+    }
+
+    #[test]
+    fn a_push_still_held_when_the_pause_ends_counts_from_there() {
+        let mut wizard = Wizard::default();
+        rest_then(&mut wizard);
+        hold(&mut wizard, PRO[0], 0.5);
+        wizard.feed(STILL[0], 0.02);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+        hold(&mut wizard, PRO[1], PAUSE_SECONDS);
+        assert_eq!(wizard.progress(), 0.0);
+        hold(&mut wizard, PRO[1], HOLD_SECONDS + 0.04);
+        assert_eq!(wizard.progress(), 1.0);
+        hold(&mut wizard, STILL[0], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(2));
+        assert_eq!(wizard.recording.steps[1].mean().map(|mean| mean[0].round() as i16), Some(PRO[1][0]));
+    }
+
+    /// Pushes let go during the pause leave nothing behind: not a hold, not a peak that a later
+    /// release is measured against, and not a cap that "can't be held out".
+    #[test]
+    fn pushes_let_go_during_the_pause_are_forgotten() {
+        // Five taps that come back to rest, and one long push that stops short of rest: it is
+        // steady there only once the pause is over.
+        for (pushes, push, rest, let_go) in [(5, 0.1, STILL[0], 0.1), (1, 0.8, STUCK[2], SETTLE_SECONDS + 0.1)] {
+            let mut wizard = Wizard::default();
+            rest_then(&mut wizard);
+            hold(&mut wizard, PRO[0], 0.5);
+            wizard.feed(STILL[0], 0.02);
+            for _ in 0..pushes {
+                hold(&mut wizard, PRO[0], push);
+                hold(&mut wizard, rest, let_go);
+            }
+            assert_eq!((wizard.stage(), wizard.progress(), wizard.restarts), (Stage::Step(1), 0.0, 0), "{rest:?}");
+            assert_eq!((wizard.peaks, wizard.early, wizard.mismatch()), ([0.0; 6], false, None), "{rest:?}");
+            assert!(!wizard.recording.has_step(1), "{rest:?}");
+            hold(&mut wizard, rest, PAUSE_SECONDS);
+            hold(&mut wizard, PRO[1], 0.5);
+            hold(&mut wizard, STILL[0], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(2), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn going_back_or_skipping_listens_at_once() {
+        for skip in [false, true] {
+            let mut wizard = Wizard::default();
+            rest_then(&mut wizard);
+            hold(&mut wizard, PRO[0], 0.5);
+            hold(&mut wizard, STILL[0], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(1));
+            if skip {
+                wizard.skip()
+            } else {
+                wizard.back()
+            }
+            let index = if skip { 2 } else { 0 };
+            assert_eq!(wizard.stage(), Stage::Step(index));
+            hold(&mut wizard, PRO[index], 0.5);
+            assert_eq!(wizard.progress(), 1.0);
+        }
     }
 
     #[test]
@@ -1240,7 +1376,7 @@ mod tests {
         rest_then(&mut wizard);
         for reading in &PRO[..2] {
             hold(&mut wizard, *reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Step(2));
         wizard.back();
@@ -1260,7 +1396,7 @@ mod tests {
         for (index, reading) in PRO.map(weak).into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
@@ -1279,6 +1415,59 @@ mod tests {
         assert!(!wizard.recording.has_step(0));
     }
 
+    /// #32862: a cap silent with hands off can keep reporting a slight lean under a resting hand.
+    #[test]
+    fn a_resting_hand_neither_completes_a_step_nor_joins_two_nudges() {
+        let mut wizard = Wizard::default();
+        let hand = [12, -5, 3, 0, 4, -30];
+        hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+        hold(&mut wizard, hand, TOUCH_SECONDS);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+
+        // Leave the hand where it was during Touch, then lift it off.
+        hold(&mut wizard, hand, 0.5);
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+
+        // Two short pushes with the hand still on the cap between them.
+        for _ in 0..2 {
+            hold(&mut wizard, PRO[0], 0.24);
+            hold(&mut wizard, hand, 0.1);
+        }
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+        assert!(!wizard.recording.has_step(0));
+
+        hold(&mut wizard, PRO[0], 0.5);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
+    }
+
+    #[test]
+    fn resting_on_the_long_side_does_not_hide_the_short_push() {
+        for sign in [1, -1] {
+            let hand = [60 * sign, 0, 0, 0, 0, 0];
+            let mut wizard = Wizard::default();
+            hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+            hold(&mut wizard, hand, TOUCH_SECONDS + 0.5);
+            hold(&mut wizard, [0; 6], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(0));
+            let mut steps = PRO;
+            steps[0] = [500 * sign, 0, 0, 0, 0, 0];
+            steps[1] = [-50 * sign, 0, 0, 0, 0, 0];
+            for (index, reading) in steps.into_iter().enumerate() {
+                assert_eq!(wizard.stage(), Stage::Step(index));
+                hold(&mut wizard, reading, 0.5);
+                hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
+            }
+            let calibration = wizard.result().unwrap().unwrap();
+            assert_eq!(calibration.apply(steps[1])[0], -FULL_SCALE);
+            assert!(calibration.axes[0].dead_zone <= 12);
+        }
+    }
+
     #[test]
     fn a_device_that_goes_ten_times_further_one_way_finishes_and_calibrates() {
         // Slide right goes to +500, slide left only to -50; the other axes as the Pro.
@@ -1290,7 +1479,7 @@ mod tests {
         for (index, reading) in steps.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, STILL[0], 0.1);
+            hold(&mut wizard, STILL[0], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!((calibration.axes[0].source, calibration.axes[0].full), (0, [50, 500]));
@@ -1308,7 +1497,7 @@ mod tests {
         for (index, reading) in steps.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index), "{rest:?}");
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, rest[0], 0.1);
+            hold(&mut wizard, rest[0], 0.1 + PAUSE_SECONDS);
         }
         wizard
     }
@@ -1340,7 +1529,7 @@ mod tests {
         for (index, reading) in PRO.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             // While the cap hasn't been touched, the last step's stuck reading isn't a hold.
-            hold(&mut wizard, STUCK[index], 1.0);
+            hold(&mut wizard, STUCK[index], PAUSE_SECONDS + 1.0);
             assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             hold(&mut wizard, reading, 0.5);
             hold(&mut wizard, STUCK[index + 1], SETTLE_SECONDS + 0.1);
@@ -1387,7 +1576,7 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             if index > 0 {
                 // Sitting where the last step settled isn't a hold.
-                jitter(&mut wizard, STUCK[index], NOISE, 1.0);
+                jitter(&mut wizard, STUCK[index], NOISE, PAUSE_SECONDS + 1.0);
                 assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             }
             hold(&mut wizard, reading, 0.5);
@@ -1412,7 +1601,7 @@ mod tests {
             let mut wizard = Wizard::default();
             hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
             hold(&mut wizard, [250, 0, 0, 0, 0, 0], 0.5);
-            cycle(&mut wizard, &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
+            cycle(&mut wizard, &[[10, 0, 0, 0, 0, 0], [15, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
             assert_eq!(wizard.stage(), Stage::Step(1));
             wizard
         };
@@ -1451,7 +1640,7 @@ mod tests {
             assert_eq!(wizard.stage(), Stage::Step(index));
             if index > 0 {
                 // Dithering where the last step settled doesn't fill this one.
-                cycle(&mut wizard, &dither(STUCK[index]), 1.0);
+                cycle(&mut wizard, &dither(STUCK[index]), PAUSE_SECONDS + 1.0);
                 assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(index), 0.0));
             }
             hold(&mut wizard, reading, 0.5);
@@ -1497,7 +1686,7 @@ mod tests {
         hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
         cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
-        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], 0.2);
+        cycle(&mut wizard, &[[8, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [12, 0, 0, 0, 0, 0]], PAUSE_SECONDS + 0.2);
         assert_eq!(wizard.progress(), 0.0);
         cycle(&mut wizard, &[[7, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [13, 0, 0, 0, 0, 0]], 0.2);
         assert!(wizard.progress() > 0.0);
@@ -1513,6 +1702,8 @@ mod tests {
         wizard.feed([0; 6], 0.02);
         assert_eq!(wizard.stage(), Stage::Step(1));
         assert_eq!(wizard.settled.map(|settled| settled.count), Some(1));
+        hold(&mut wizard, [0; 6], PAUSE_SECONDS + 0.02);
+        assert_eq!(wizard.settled.map(|settled| settled.count), Some(1));
         hold(&mut wizard, [-100, 0, 0, 0, 0, 0], 0.2);
         assert_eq!((wizard.stage(), wizard.progress() > 0.0), (Stage::Step(1), true));
     }
@@ -1525,7 +1716,7 @@ mod tests {
             let mut wizard = Wizard::default();
             hold(&mut wizard, [0; 6], REST_SECONDS + TOUCH_SECONDS + 0.1);
             hold(&mut wizard, [100, 0, 0, 0, 0, 0], 0.5);
-            hold(&mut wizard, [10, 0, 0, 0, 0, 0], SETTLE_SECONDS + 0.1);
+            hold(&mut wizard, [10, 0, 0, 0, 0, 0], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
             assert_eq!(wizard.stage(), Stage::Step(1));
             assert_eq!(wizard.tolerance(0), 4.0);
             wizard
@@ -1599,7 +1790,7 @@ mod tests {
         let lopsided = [[10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0], [14, 0, 0, 0, 0, 0]];
         cycle(&mut wizard, &lopsided, SETTLE_SECONDS + 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
-        cycle(&mut wizard, &lopsided, 1.0);
+        cycle(&mut wizard, &lopsided, PAUSE_SECONDS + 1.0);
         assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(1), 0.0));
         hold(&mut wizard, [16, 0, 0, 0, 0, 0], 0.2);
         assert!(wizard.progress() > 0.0);
@@ -1628,7 +1819,7 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(1));
         assert_eq!((wizard.recording.settled[0].min, wizard.recording.settled[0].max), (low, low));
         // Coming back to its true rest afterwards doesn't undo that: the next step is waiting.
-        hold(&mut wizard, STILL[0], 0.5);
+        hold(&mut wizard, STILL[0], PAUSE_SECONDS + 0.5);
         assert_eq!((wizard.stage(), wizard.progress()), (Stage::Step(1), 0.0));
         // No frame of where it settled went into the step as held.
         assert_eq!((wizard.recording.steps[0].min[0], wizard.recording.steps[0].max[4]), (PRO[0][0], PRO[0][4]));
@@ -1649,7 +1840,7 @@ mod tests {
         for (index, reading) in PRO.into_iter().enumerate() {
             assert_eq!(wizard.stage(), Stage::Step(index));
             hold(&mut wizard, reading, 0.5);
-            cycle(&mut wizard, if index % 2 == 0 { &above } else { &below }, SETTLE_SECONDS + 0.1);
+            cycle(&mut wizard, if index % 2 == 0 { &above } else { &below }, SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         for still in above.iter().chain(&below).chain(&wander) {
@@ -1663,7 +1854,7 @@ mod tests {
         hold(&mut wizard, STUCK[0], REST_SECONDS + TOUCH_SECONDS + 0.1);
         for reading in &PRO[..2] {
             hold(&mut wizard, *reading, 0.5);
-            hold(&mut wizard, STUCK[1], SETTLE_SECONDS + 0.1);
+            hold(&mut wizard, STUCK[1], SETTLE_SECONDS + 0.1 + PAUSE_SECONDS);
         }
         assert_eq!(wizard.stage(), Stage::Step(2));
     }
@@ -1951,7 +2142,7 @@ mod tests {
         hold(&mut wizard, [0; 6], 0.1);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, [0; 6], 0.1);
+            hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!(calibration.axes[0].dead_zone, 12);
@@ -1980,7 +2171,7 @@ mod tests {
         hold(&mut wizard, [0; 6], 0.1);
         for reading in PRO {
             hold(&mut wizard, reading, 0.5);
-            hold(&mut wizard, [0; 6], 0.1);
+            hold(&mut wizard, [0; 6], 0.1 + PAUSE_SECONDS);
         }
         let calibration = wizard.result().unwrap().unwrap();
         assert_eq!(calibration.axes[0].dead_zone, 12);
@@ -2067,10 +2258,42 @@ mod tests {
         let diag = frames(&mut settle, [55, 55, 0, 0, 0, 0], 1.0);
         assert_eq!((diag[0], diag[1]), (55, 55), "held diagonal push stays");
 
-        // An active push in translation (e.g. pan X = 200) with a slight hand lean on rotation (Yaw = 30)
-        // keeps translation active while letting the quiet rotation settle to 0.
+        // An active push in translation (e.g. pan X = 200) with a slight, steady turn (Yaw = 30)
+        // keeps both: the cap is in use, so nothing of it is cut (#32226).
         let pushed_with_lean = frames(&mut settle, [200, 0, 0, 0, 30, 0], SETTLE_AFTER_SECONDS + 0.05);
         assert_eq!(pushed_with_lean[0], 200, "pan remains active");
-        assert_eq!(pushed_with_lean[4], 0, "leaning rotation settles independently");
+        assert_eq!(pushed_with_lean[4], 30, "the gentle turn held with it stays");
+    }
+
+    /// The motion of #32226: a firm turn with a gentle, steady pan held through it, and the other
+    /// way round. While any axis is in use nothing is cut, however small and steady; once every
+    /// axis is quiet near rest the whole reading drops within the settle time.
+    #[test]
+    fn a_gentle_pan_held_through_a_turn_keeps_panning_until_the_whole_cap_is_quiet() {
+        let mut settle = Settle::default();
+        // 0.02 s frames, the pan wobbling by 1 (well within the wander), the turn changing.
+        let mut last = [0; 6];
+        for frame in 0..100 {
+            let wobble = if frame % 2 == 0 { 0 } else { 1 };
+            let turn = 150 + frame;
+            last = settle.filter([0, 0, 40 + wobble, turn, 0, 0], 0.02);
+            assert_eq!(last[2], 40 + wobble, "frame {frame}: the pan is kept while the cap turns");
+        }
+        assert_eq!(last[3], 249);
+        // A firm, steady pan with a gentle, steady turn: the pan is past the band, so the turn stays.
+        for _ in 0..100 {
+            last = settle.filter([0, 0, 250, 0, 0, 25], 0.02);
+        }
+        assert_eq!((last[2], last[5]), (250, 25), "a held pan keeps the gentle turn");
+        // The hand comes off: what is left is small and steady on every axis, so all of it drops,
+        // within the settle time and not before.
+        let mut frames_to_rest = 0;
+        while settle.filter([0, 0, 12, 0, 0, -9], 0.02) != [0; 6] {
+            frames_to_rest += 1;
+            assert!(frames_to_rest < 100, "a quiet cap comes to rest");
+        }
+        assert!((f64::from(frames_to_rest) * 0.02 - SETTLE_AFTER_SECONDS).abs() <= 0.021, "{frames_to_rest} frames");
+        // And the first change of any axis moves the whole cap again at once.
+        assert_eq!(settle.filter([0, 0, 12, 0, 0, -20], 0.02), [0, 0, 12, 0, 0, -20]);
     }
 }

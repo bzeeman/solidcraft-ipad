@@ -9,11 +9,11 @@
 //! `path` is the one key the handler refuses when it is left out: it is optional in the type, so the
 //! handler keeps its message, and required in the schema.
 //!
-//! Two keys are read only in some cases, and the contract reads them in the same cases: `ascii`
-//! only when `format` is `stl` (in any case), and `single_instance` only when `slicer` is text. A
-//! value of the wrong type that the handler reads as if the key were left out (`ascii: "yes"` next
-//! to `format: "stl"`, a number for `slicer`) is refused by the contract, as schemas.md has it: that
-//! difference is what warn and strict report.
+//! Two keys are type-checked only in some cases: `ascii` only when `format` is `stl` (in any
+//! case; the handler also takes `ascii: true` for an STL named by `path` alone), and
+//! `single_instance` only when `slicer` is text. A value of the wrong type that the handler reads
+//! as if the key were left out (`ascii: "yes"` next to `format: "stl"`, a number for `slicer`) is
+//! refused by the contract, as schemas.md has it: that difference is what warn and strict report.
 
 use std::borrow::Cow;
 
@@ -39,15 +39,16 @@ pub struct SaveMeshKeys {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MeshPath")]
     pub path: Option<MeshPath>,
-    /// The file format, in any case: `stl`, `3mf`, or `3mf-tagged` (3MF with a face tag on each
-    /// triangle, docs/formats/3mf-face-tags.md). Default: from the extension of `path` (`.3mf`
-    /// gives 3mf), else stl.
+    /// The file format, in any case: `stl`, `3mf`, `3mf-tagged` (3MF with a face tag on each
+    /// triangle, docs/formats/3mf-face-tags.md) or `obj`. Default: from the extension of `path`
+    /// (`.3mf` gives 3mf, `.obj` gives obj), else stl.
     #[serde(default)]
     pub format: Option<MeshFormat>,
     /// The bodies to save, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<MeshBodies>,
-    /// STL only (read only when `format` is `stl`): true writes ASCII STL instead of binary.
+    /// STL only: true writes ASCII STL instead of binary, whether `format` is `stl` or the
+    /// STL format comes from `path`. Its type is checked only when `format` is `stl`.
     /// Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -66,6 +67,21 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000 (the
+    /// farthest a facet may stand off a curved face; coarser gives fewer triangles). Refused with
+    /// `quality`. Default: none, `quality` decides.
+    #[serde(default, deserialize_with = "super::file::chord_mm")]
+    #[schemars(schema_with = "super::file::chord_schema")]
+    pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<super::file::FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<super::file::CurvedFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed
     /// component with two or more bodies, with those bodies as its parts, so a slicer loads them as
     /// one object with parts (other bodies stay objects of their own). `component` is refused for
@@ -79,6 +95,29 @@ pub struct SaveMeshKeys {
     /// this says. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL and OBJ only: output coordinate length unit, `mm` (the default), `cm`, `m`, `in` or `ft`.
+    #[serde(default)]
+    pub units: Option<super::file::MeshUnitsParam>,
+    /// STL and OBJ only: `body` (the default unless `named_selections` is given), `face` (one block
+    /// per B-rep face; writes ASCII STL for `stl` unless `ascii: false`) or `named` (one block per
+    /// named face group from `named_selections`, inferred when `solids` is omitted).
+    #[serde(default)]
+    pub solids: Option<super::file::SolidsParam>,
+    /// STL and OBJ (infers `solids: "named"` when `solids` is omitted; also overrides per-face
+    /// labels with `solids: "face"`): true for every saved face-only selection on the saved bodies,
+    /// or an ordered list of selection names. Default: false.
+    #[serde(default)]
+    pub named_selections: Option<super::file::NamedSelectionsParam>,
+    /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
+    /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
+    /// false. An object with parts (`objects: component`) is laid out as one. The design itself is not
+    /// changed. Default: false, every body where it lies.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
+    /// OBJ only: write exact non-seam B-rep creases (and, when grouped, boundary edges between
+    /// distinct exported face groups) as Wavefront OBJ `l` line segments. Default: false.
+    #[serde(default)]
+    pub feature_edges: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,
@@ -97,7 +136,7 @@ fn leave_unread(value: &mut Value) {
 fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<SaveMeshKeys, D::Error> {
     let mut value = Value::deserialize(d)?;
     leave_unread(&mut value);
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
+    super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
 /// Save bodies as a mesh file: binary or ASCII STL, 3MF, or 3MF with a face tag on each triangle.
@@ -123,10 +162,10 @@ impl JsonSchema for SaveMeshParams {
     }
 }
 
-const SAVE_MESH: &str = "Save bodies as a mesh file: binary or ASCII STL, 3MF, or 3MF with a face tag on each triangle. The format is `format`, else the extension of `path`, else STL. With `slicer`, the saved file is then sent to that program. Nothing is added to undo.";
+const SAVE_MESH: &str = "Save bodies as a mesh file: binary or ASCII STL, 3MF, 3MF with a face tag on each triangle, or OBJ. The format is `format`, else the extension of `path`, else STL. With `slicer`, the saved file is then sent to that program. Nothing is added to undo.";
 
-/// The pattern for `format`: the three words, in any case.
-const FORMAT_PATTERN: &str = "^([Ss][Tt][Ll]|3[Mm][Ff]|3[Mm][Ff]-[Tt][Aa][Gg][Gg][Ee][Dd])$";
+/// The pattern for `format`: the four words, in any case.
+const FORMAT_PATTERN: &str = "^([Ss][Tt][Ll]|3[Mm][Ff]|3[Mm][Ff]-[Tt][Aa][Gg][Gg][Ee][Dd]|[Oo][Bb][Jj])$";
 
 /// The pattern for `quality`: the three words, in any case, with whitespace around them allowed
 /// (the handler trims).
@@ -221,12 +260,14 @@ impl JsonSchema for MeshBodies {
 /// A mesh format, as `file.save_mesh` reads `format` (the words in any case).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshFormat {
-    /// STL, binary unless `ascii` is true.
+    /// STL, binary unless `ascii` is true or `solids` groups faces.
     Stl,
     /// 3MF.
     ThreeMf,
     /// 3MF with a face tag on each triangle.
     ThreeMfTagged,
+    /// Wavefront OBJ.
+    Obj,
 }
 
 impl<'de> Deserialize<'de> for MeshFormat {
@@ -235,7 +276,8 @@ impl<'de> Deserialize<'de> for MeshFormat {
             "stl" => Ok(MeshFormat::Stl),
             "3mf" => Ok(MeshFormat::ThreeMf),
             "3mf-tagged" => Ok(MeshFormat::ThreeMfTagged),
-            other => Err(D::Error::custom(whole(format!("unknown mesh format `{other}` (stl, 3mf, 3mf-tagged)")))),
+            "obj" => Ok(MeshFormat::Obj),
+            other => Err(D::Error::custom(whole(format!("unknown mesh format `{other}` (stl, 3mf, 3mf-tagged, obj)")))),
         }
     }
 }
@@ -246,7 +288,7 @@ impl JsonSchema for MeshFormat {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "stl, 3mf or 3mf-tagged, in any case.",
+            "description": "stl, 3mf, 3mf-tagged or obj, in any case.",
             "type": "string",
             "pattern": FORMAT_PATTERN
         })
@@ -324,7 +366,8 @@ impl JsonSchema for MeshObjects {
     }
 }
 
-/// What happened when the saved file was handed to `slicer`. Only the one that applies is there.
+/// What happened when the saved file was handed to `slicer`. Only the one that applies is there,
+/// with `one_window_setting` beside `slicer` when it applies too.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct SlicerDelivery {
     /// The slicer's name: the file was opened there.
@@ -341,23 +384,45 @@ pub struct SlicerDelivery {
     /// not sent. The file is saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slicer_timeout: Option<String>,
+    /// Beside `slicer`: the name of the slicer's own setting that keeps one window, when the
+    /// file was to go to a slicer already running but the slicer's settings file says that
+    /// setting is off, so the slicer opens each file in a window of its own (OrcaSlicer, Bambu
+    /// Studio; #22558).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_window_setting: Option<String>,
 }
 
 /// What `file.save_mesh` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct SaveMeshResult {
     /// The file written, as given.
     pub path: String,
     /// Its size in bytes.
     pub bytes: usize,
-    /// The format written: StlBinary, StlAscii, ThreeMf or ThreeMfTagged.
+    /// The format written: StlBinary, StlAscii, ThreeMf, ThreeMfTagged or Obj.
     pub format: String,
-    /// With `slicer` or `lay_on_print_faces` only: the bodies that were saved laid on their print face.
+    /// OBJ only: every file written, the material library (when ungrouped and coloured) first and the mesh file last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// STL and OBJ with `units`: the length unit the coordinates were written in (`mm`, `cm`, `m`, `in` or `ft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// STL and OBJ with `solids: "face"` or `solids: "named"`: each solid or group written, with its facet count and area.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_groups: Vec<super::file::SolidGroupReport>,
+    /// OBJ with `feature_edges: true`: count of Wavefront OBJ `l` feature-edge segments written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_edges: Option<usize>,
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: the bodies that were saved laid on
+    /// their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
-    /// With `slicer` or `lay_on_print_faces` only: a warning for each body that has a print face but
-    /// was saved as it lies, and for each face the mesh path left short of its smallest angle or
-    /// chord tolerance (led by its body's name).
+    /// With `side_by_side` only: how the parts were laid out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_by_side: Option<Box<super::print_face::SideBySide>>,
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: a warning for each body that has a
+    /// print face but was saved as it lies, for each part that was not laid out, and for each face
+    /// the mesh path left short of its smallest angle or chord tolerance (led by its body's name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// The bodies left out because they could not be meshed (each also has a line in `warnings`).

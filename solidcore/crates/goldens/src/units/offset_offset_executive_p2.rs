@@ -314,7 +314,7 @@ struct Inputs {
     /// `std::unordered_map` buckets are keyed by object address, so the order of the
     /// tolerance-merge averaging of degenerate side-wall vertices follows the heap
     /// layout of the process (finding
-    /// `plan/findings/offset.offset_executive_p2--exact-2tol-shell-heap-layout.md`).
+    /// finding `offset.offset_executive_p2--exact-2tol-shell-heap-layout`).
     #[serde(default)]
     heap_ordered_vertices: bool,
     /// Attributed case (#1462, fixtures only): every source face and edge gets its own
@@ -1620,7 +1620,7 @@ pub(super) fn register_notification_brep(
 /// snapshot block, which the native purity bit compares, does not record them.
 fn purity_state(brep: &Brep) -> Result<String, SolidError> {
     let mut state = brep.clone_standing_for_self()?;
-    // nor the surfaces' caches: the standing copy shares the source's cache slots, so its
+    // nor the surfaces' caches: standing copies get private slots now, though old
     // Debug would show the caches the operation built (#2715); each surface gets a
     // value copy of its own
     let faces: Vec<_> = state.faces().ids().collect();
@@ -2087,6 +2087,7 @@ fn generated(rng: &mut Rng) -> Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::math::det;
 
     /// tangency-labs/solidcraft#18634: the `review_box_translated_*_null` rows' 1e-3 box
     /// at (1e6, 1e6, 1e6) was refused by its constructor (status 1001), as main's
@@ -3257,10 +3258,10 @@ mod tests {
     /// `(n + 64) eps` of the upper total.
     fn half_pipe_angular_integral(arc: f64) -> (f64, f64) {
         use std::f64::consts::PI;
-        let w = |y: f64| PI - 2.0 * (y / HALF_PIPE_R).asin();
+        let w = |y: f64| PI - 2.0 * det::asin(y / HALF_PIPE_R);
         let f = |z: f64| w(1.0 + arc - (arc * arc - z * z).sqrt());
         // as `arc_end` in the generator
-        let ze = arc * 45.0_f64.to_radians().sin();
+        let ze = arc * det::sin(45.0_f64.to_radians());
         let n: u32 = 1 << 20;
         let z = |i: u32| {
             if i == n {

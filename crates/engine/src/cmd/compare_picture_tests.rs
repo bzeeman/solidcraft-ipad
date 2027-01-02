@@ -3,7 +3,8 @@
 
 use std::io::Cursor;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::super::Session;
 use image::ImageEncoder as _;
@@ -43,6 +44,19 @@ fn png_rgba(w: usize, h: usize, paint: impl Fn(usize, usize) -> [u8; 4]) -> Vec<
 
 fn jpeg(w: usize, h: usize, paint: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
     jpeg_q(w, h, 90, paint)
+}
+
+/// `jpeg` with an EXIF orientation of `orientation` (1 to 8) put right after its start marker:
+/// an APP1 segment, "Exif\0\0", then a big-endian TIFF with the one tag 0x0112.
+fn tagged(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+    let tiff = [b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0];
+    let length = u16::try_from(2 + 6 + tiff.len()).expect("a short segment");
+    let mut with_exif = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    with_exif.extend(length.to_be_bytes());
+    with_exif.extend(b"Exif\0\0");
+    with_exif.extend(tiff);
+    with_exif.extend(&jpeg[2..]);
+    with_exif
 }
 
 fn jpeg_q(w: usize, h: usize, q: u8, paint: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
@@ -298,17 +312,48 @@ fn fit_width_keeps_the_models_aspect() {
     }
 }
 
+/// A 40 mm square picture of 1000 px and a model 40 mm one way and 48 mm the other, which is
+/// more than the grid at the picture's scale: the 8 mm stay on the side that is too long (#44864).
+#[test]
+fn a_large_picture_and_a_model_past_the_grid_keep_one_scale() {
+    let path = reference("large.png", &rect_picture(1100, 1100, 50, 50, 1050, 1050));
+    for (fit, x, z) in [("width", 40.0, 48.0), ("height", 48.0, 40.0)] {
+        let mut s = Session::default();
+        box_body(&mut s, "Box", x, 10.0, z);
+        let out = run(&mut s, "inspect.compare_picture", json!({"reference": path, "view": "front", "fit": fit}));
+        assert!(near(out["overlap"].as_f64(), 40.0 / 48.0, 0.01), "{fit}: overlap {}", out["overlap"]);
+        let [top, bottom, left, right] = <[_; 4]>::try_from(edges(&out)).unwrap();
+        let (long, matching) = if fit == "width" { ([top, bottom], [left, right]) } else { ([left, right], [top, bottom]) };
+        for i in 0..9 {
+            assert!(near(long[0][i].zip(long[1][i]).map(|(a, b)| a + b), 8.0, 0.3), "{fit}: {long:?}");
+            assert!(matching.iter().all(|side| near(side[i], 0.0, 0.3)), "{fit}: {matching:?}");
+        }
+    }
+}
+
+/// A slanted line two pixels wide, lost when the picture gets smaller with a much taller model:
+/// that is said, not answered with an overlap of zero.
+#[test]
+fn a_part_too_thin_for_the_smaller_grid_is_refused() {
+    let line = |x: usize, y: usize| (1022..=1023).contains(&(x + y));
+    let path = reference("thin.png", &png(1024, 1024, |x, y| if line(x, y) { [0, 0, 0] } else { [255, 255, 255] }));
+    let mut s = Session::default();
+    box_body(&mut s, "Tall", 10.0, 10.0, 40.0);
+    let e = s.execute("inspect.compare_picture", &json!({"reference": path, "view": "front"})).unwrap_err().to_string();
+    assert!(e.contains("too thin to compare"), "{e}");
+}
+
 #[test]
 fn a_narrow_model_fits_the_grid_not_the_memory() {
     let mut s = Session::default();
     // A 2 mm x 1000 mm sliver seen from the front: fitted by width against a 1024-wide
-    // picture it used to become 1024 x 524 288 booleans. The fitted model now takes the
-    // same MAX_GRID cap as the picture, so the comparison just runs.
+    // picture it used to become 1024 x 524 288 booleans. Picture and model now get smaller
+    // together until both fit the grid, so the comparison just runs.
     box_body(&mut s, "Sliver", 2.0, 1.0, 1000.0);
     let path = reference("sliver.png", &rect_picture(1030, 1010, 3, 5, 1027, 1005));
     let out = run(&mut s, "inspect.compare_picture", json!({"reference": path, "view": "front", "overlay": false}));
-    // The shapes are nothing alike (the sliver is 1:500, the picture 1024:1000), and the
-    // capped model grid keeps the overlap small — what matters is that it ran at all.
+    // The shapes are nothing alike (the sliver is 1:500, the picture 1024:1000), so they
+    // hardly overlap — what matters is that it ran at all.
     assert!(out["overlap"].as_f64().unwrap() < 0.1, "overlap {}", out["overlap"]);
 }
 
@@ -510,7 +555,7 @@ fn an_exif_orientation_is_applied_to_the_reference() {
     };
     let plain = reference("upright.jpg", &jpeg(200, 280, part(20, 20, 180, 260)));
     // The same part as it is stored turned a quarter: 280 wide, 200 tall.
-    let stored = crate::upright_image::tagged(&jpeg(280, 200, part(20, 20, 260, 180)), 6);
+    let stored = tagged(&jpeg(280, 200, part(20, 20, 260, 180)), 6);
     let turned = reference("exif6.jpg", &stored);
     let mut size = |path: &str| {
         let out = run(&mut s, "inspect.compare_picture", json!({"reference": path, "view": "front", "overlay": false}));

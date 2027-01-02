@@ -40,6 +40,11 @@ impl EditStart {
     }
 }
 
+/// A dry run (`dry_run: true`) works on a copy of the session, so it finishes no open edit.
+pub(crate) fn not_a_dry_run(params: &Value) -> bool {
+    params.get("dry_run").and_then(Value::as_bool) != Some(true)
+}
+
 /// A move that records no history (`capture: false`) is a pending placement, not a new edit.
 pub(crate) fn captures_history(params: &Value) -> bool {
     params.get("capture").and_then(Value::as_bool) != Some(false)
@@ -47,28 +52,19 @@ pub(crate) fn captures_history(params: &Value) -> bool {
 
 /// Mixed annotation/joint setters preserve calls that only rename, hide or show their receiver.
 pub(crate) fn changes_editor_fields(params: &Value) -> bool {
-    let fields = params.get("set").unwrap_or(params);
-    let Some(fields) = fields.as_object() else { return true };
+    let set = params.get("set");
+    let Some(fields) = set.unwrap_or(params).as_object() else { return true };
     if fields.is_empty() {
         return true;
     }
     fields.keys().any(|key| {
+        // joint.edit names its receiver at the top level. A note's set.joint edits the callout.
+        if key == "joint" {
+            return set.is_some();
+        }
         !matches!(
             key.as_str(),
-            "id" | "note"
-                | "joint"
-                | "table"
-                | "view"
-                | "fill"
-                | "tag"
-                | "drawing"
-                | "sheet"
-                | "name"
-                | "hidden"
-                | "visible"
-                | "hide"
-                | "show"
-                | "shown"
+            "id" | "note" | "table" | "view" | "fill" | "tag" | "drawing" | "sheet" | "name" | "hidden" | "visible" | "hide" | "show" | "shown"
         )
     })
 }
@@ -116,6 +112,7 @@ impl Session {
         if !matches!(command, "sketch.finish" | "sketch.cancel") || (self.active_sketch.is_none() && self.active_sheet_sketch.is_none()) {
             return run(self);
         }
+        let finished = (command == "sketch.finish").then_some(self.active_sketch).flatten();
         let previous = (self.open_drawing, self.model_focus);
         let selection = (!self.edit_receiver_is_focused()).then(|| self.selection.clone());
         if let Some(entry) = &self.active_sheet_sketch {
@@ -128,6 +125,11 @@ impl Session {
         (self.open_drawing, self.model_focus) = previous;
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }
@@ -151,6 +153,23 @@ impl Session {
                 .get("items")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(|item| serde_json::from_value::<crate::Sel>(item.clone()).ok()).collect::<Vec<_>>());
+            // A mixed delete must consume the active sketch entities before its nested
+            // structural commands finish the edit. Finishing here would make the delete
+            // handler skip those entities as geometry outside an open sketch.
+            if self.active_sketch.is_some()
+                && selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::Sel::SketchCurve { .. }
+                            | crate::Sel::SketchPoint { .. }
+                            | crate::Sel::SketchMidpoint { .. }
+                            | crate::Sel::SketchConstraint { .. }
+                            | crate::Sel::SketchPattern { .. }
+                    ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
+                })
+            {
+                return false;
+            }
             return selected.as_deref().unwrap_or(&self.selection).iter().any(|item| {
                 matches!(item, crate::Sel::Body { .. } | crate::Sel::Feature { .. } | crate::Sel::Occurrence { .. } | crate::Sel::Drawing { .. })
             });
@@ -249,6 +268,7 @@ impl Session {
         if self.edit_entry_depth != 0 || !self.command_starts_edit(spec, params) {
             return Ok(None);
         }
+        self.finish_mode_for(spec);
         if spec.id == "sketch.edit"
             && let Some(key) = params.get("sketch").and_then(|value| match value {
                 Value::String(s) => Some(s.clone()),
@@ -273,16 +293,22 @@ impl Session {
     }
 
     fn finish_open_edits(&mut self) -> Result<Option<SketchFinishEvent>> {
+        let finished = self.active_sketch;
         let selection = ((self.active_sketch.is_some() || self.active_sheet_sketch.is_some()) && !self.edit_receiver_is_focused())
             .then(|| self.selection.clone());
         let result = self.finish_edit_receivers();
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }
 
-    fn finish_edit_receivers(&mut self) -> Result<Option<SketchFinishEvent>> {
+    pub(crate) fn finish_edit_receivers(&mut self) -> Result<Option<SketchFinishEvent>> {
         let mut first = None;
         if let Some(sketch) = self.active_sketch {
             let mut event = SketchFinishEvent {
@@ -353,7 +379,8 @@ impl Session {
                 if self.command_starts_edit(spec, params) {
                     self.edit_entry_depth = self.edit_entry_depth.saturating_add(1);
                 }
-                let result = spec.allowed(self).map_err(|why| EngineError::Disabled(spec.id.into(), why)).and_then(|()| (spec.run)(self, params));
+                let result =
+                    spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.into(), why)).and_then(|()| (spec.run)(self, params));
                 self.edit_source_sketch = source;
                 result.map(|value| finished_reply(value, event.as_ref()))
             }
@@ -408,6 +435,7 @@ impl Session {
             return false;
         }
         self.model = prepared.model;
+        self.note_body_origins();
         if let Ok(mut cache) = self.world_cache.lock() {
             *cache = prepared.world_cache;
         }

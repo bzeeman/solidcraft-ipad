@@ -5,7 +5,10 @@
 # User guide
 
 - [Getting started](guide/getting-started.md)
+  - [Installing and hosting reference](guide/install-reference.md)
+  - [Command-line reference](guide/cli-reference.md)
 - [A tour of the window](guide/ui-tour.md)
+  - [Window and layout reference](guide/window-reference.md)
 - [How a design is built](guide/design-approach.md)
 - [2D Timeline](guide/timeline-2d.md)
 - [Sketching and constraints](guide/sketching.md)
@@ -14,6 +17,7 @@
 - [Parameters and expressions](guide/parameters.md)
 - [Components and joints](guide/assemblies.md)
 - [Sheet metal](guide/sheet-metal.md)
+- [Welds](guide/welds.md)
 - [Plastic parts](guide/plastic.md)
 - [Import and export](guide/files.md)
 - [Keeping designs on a network share](guide/network-share.md)

@@ -35,6 +35,38 @@ fn boxes_one_apart_do_not_meet_and_their_distance_is_one() {
 }
 
 #[test]
+fn a_gap_after_a_body_moved_is_not_read_from_what_was_kept_of_it() {
+    use solidcore_ops::contact::{GapPlacement, GapReady};
+    all_fixes();
+    let still = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut moved = still;
+    moved[3][0] = 2.0;
+    let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let b = make_sphere([3.0, 0.5, 0.5], 1.0).unwrap(); // 1 from the box
+    let near = make_sphere([2.5, 0.5, 0.5], 1.0).unwrap(); // 0.5 from it
+    let (of_a, of_b) = (GapReady::default(), GapReady::default());
+    let placement = GapPlacement::new(&still, &still, 1e-6, f64::INFINITY)
+        .unwrap()
+        .settling_for(1e-3, 0);
+    let gap = |b: &solidcore_ops::Body| {
+        a.placed_gap(&of_a, (b, &of_b), &placement, &mut 1_000_000)
+            .unwrap()
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    assert!((gap(&b) - 1.0).abs() <= 1e-3);
+    b.transform(&moved).unwrap();
+    assert!((gap(&b) - 3.0).abs() <= 1e-3, "{}", gap(&b));
+    assert!((gap(&near) - 0.5).abs() <= 1e-3, "{}", gap(&near));
+}
+
+#[test]
 fn a_body_meets_itself_and_one_it_encloses() {
     all_fixes();
     let a = make_box([0.0, 0.0, 0.0], [3.0, 3.0, 3.0]).unwrap();
@@ -94,4 +126,26 @@ fn a_tolerance_or_width_not_finite_and_positive_is_refused() {
         let e = a.boundary_distance(&b, bad).unwrap_err();
         assert!(refused(e.clone()), "{bad}: {e:?}");
     }
+}
+
+#[test]
+fn a_pin_inside_a_through_bore_only_meets_the_ring_within_reach() {
+    use solidcore_ops::{boolean::boolean, make_cylinder, BooleanOp};
+
+    all_fixes();
+    let outer = make_cylinder([0.0; 3], 6.0, 4.5).unwrap();
+    let cutter = make_cylinder([0.0, 0.0, -1.0], 4.25, 7.0).unwrap();
+    let ring = boolean(outer, cutter, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let pin = make_cylinder([0.0, 0.0, 1.5], 4.0, 3.0).unwrap();
+
+    // The top faces share a plane, but the rims are 4.25 - 4.0 = 0.25 apart.
+    assert!(!ring.meets(&pin, 0.003).unwrap());
+    assert!(!pin.meets(&ring, 0.003).unwrap());
+    assert!(ring.meets(&pin, 0.26).unwrap());
+
+    // A pin shifted by the clearance touches the wall.
+    let tangent = make_cylinder([0.25, 0.0, 1.5], 4.0, 3.0).unwrap();
+    assert!(ring.meets(&tangent, 0.003).unwrap());
 }

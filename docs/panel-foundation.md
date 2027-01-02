@@ -131,6 +131,9 @@ all-collapsed stacks.
 
 Expanded dock sizing can declare `preferred_extent` on the stack axis. An
 omitted preference remains None; saved legacy size does not imply a new override.
+Plugin panels record a claimed opening height separately from a user's choice:
+a changed manifest default replaces that claimed height, while resizing clears its
+provenance. Older saved instances without the marker keep their stored extent.
 After reserving every presented minimum, allocation processes `extent_priority`
 tiers highest-first, compressing requested surplus proportionally within a tier
 when necessary. Older/common preferences use rank 0; nonexplicit members receive
@@ -210,10 +213,21 @@ refuses structural app commands. `NO_SPACE` refuses neutral or worsening overflo
 except Close, Collapse (including expansion), Focus, or a strict improvement of one
 extent without increasing the other.
 
-Drags start after six logical points. Invisible card-edge regions select adjacent
-columns or stacked sections; the centre joins tabs and measured tab halves choose
-insertion. Side ordering accounts for both dock side and RTL. Empty space has no
-implicit float fallback. Floating is an explicit menu/command action.
+Drags start after six logical points. Invisible card-edge regions select
+adjacent columns or stacked sections; the centre joins tabs and measured tab
+halves choose insertion. Side ordering accounts for both dock side and RTL. In
+the app, every point inside the app window that no dock target takes, including
+other cards and chrome, is an explicit Float target: the preview carries a
+Floating destination at the pointer, clamped into the workspace (just below the
+toolbar band when the pointer is over it), and the held panel is drawn there at
+full opacity. Release commits the shown float, even a few points off the last
+move. A lone floating panel keeps its grab offset. A rejected target never
+floats, Escape cancels, and outside the app window the Window target applies. A
+fixture host without `set_float_on_empty_drop(true)` keeps no landing on empty
+space, and the drag cancels. Floating is also an explicit menu/command action.
+It lifts the panel a step up and in from where its card shows, so a panel
+docked on the right does not land on a left-docked Browser; a panel with no
+shown card floats at the free area's top-left corner.
 
 Once a Move crosses that threshold, the current moved instance's full presentation
 title follows the cursor on the existing preview paint layer, including over
@@ -342,13 +356,20 @@ On the desktop, the area outside the app window is one more drop target,
 follows the same prepare, preview and commit path as the dock targets, and uses
 the same destination as **Pop out to window**. While it is selected, the window
 the panel will open in is shown at that screen place, with the panel's body as
-painted in that frame. Its content has the panel's size in the app. A panel in
+painted in that frame. Its content has the panel's size in the app: a card of
+the bottom strip that has a body under its header (History at its 2D height)
+keeps its
+shape too, as wide as in the strip, with the window's chrome in place of its
+header, and **Pop out to window** opens that shape as wide as the app's dock
+area. A strip of one row in
 the bottom strip has no body there to show: with live drag paint, which hides it
 in the app, its body is laid out once as the side card the app's left edge would
 dock it as (a new column of the dock's full height), and its window takes that
 card's shape and paint, kept taller than wide so the panel keeps that vertical
 layout. Before its content is measured, that card has the dock's height, and the
-window fits its content once measured, as a side card does. Like live drag
+window fits its content once measured, as a side card does. A panel with
+nothing to measure (an empty History) takes the least height that keeps that
+layout, not the dock's. Like live drag
 paint, it runs no second body and changes no layout. Release opens the panel
 there, only after that window was shown, and the panel keeps that same window.
 Release over the app, Escape, focus loss or a changed app window cancels and
@@ -356,6 +377,38 @@ closes it. The window is the one **Pop out to window** opens, and closing it
 docks the panel where it was. Where the platform does not report the app
 window's screen position, or on the web, a drag past the app's edge keeps the
 panel in the app.
+
+With the Layout preference **Use the app's title bar in panel windows** (desktop
+only, on by default), a panel window has the app's own title bar (the shared
+window chrome) in place of the system's. That title bar holds the panel's title
+with its grip: dragging the grip over the app shows the normal dock target, and
+release docks the panel there. Over the place the panel left, that place is the
+target, the whole card it had there: the preview shows it at its old place and
+size, and release returns it as closing its window does. Release commits only a
+target the app has shown, and whatever cancels the app's own drags cancels this
+one. The grip's places are carried in the operating system's screen units
+(physical pixels on Windows and X11, points on macOS), so the target is under
+the pointer also when the panel's window and the app's window are on monitors of
+different scales. Where the platform does not report a window's screen position
+(Wayland), a grip drag docks nothing and the grip has no tooltip that says it
+would: the window's menu and its close button dock the panel there. At its
+trailing end it has the panel's menu with
+the dock places and the app's panels to join, as the docked menu offers them,
+then Close. As in the docked header, a panel's own content takes the title's
+place when the app's host gives it that place (`set_header_content`, the
+Browser's search box): the title bar keeps the grip alone, the panel draws its
+`ContentSlot::Title` between the grip and the menu, before its body, and a
+header action the host hides is left out. The panel's actions sit in the title
+bar too, before the menu, when they fit beside the title, by the rule of a
+docked header; a narrower window has them in a row under the title bar, as the
+docked card's action row. **Pop out to window** opens the window at least wide
+enough for the title bar to hold them. The body has the docked card's metrics and content
+inset. The window shown
+while a panel is dragged out has the same title bar,
+actions and layout, with the title's place kept free for the panel's content, so
+nothing moves on release. With that preference off, a
+panel window is the system's window with the earlier layout, also during a drag
+out; it has no title's place, so such content stays in the panel's body.
 
 Panels in the workspace use the ribbon's theme fill and backdrop blur. The
 system's Reduce Transparency setting keeps the panels opaque. Explicit opacity
@@ -461,3 +514,48 @@ scenarios are the locations for authored regression cases. This source describes
 contracts and review fixtures; it does not claim tests, native screenshots,
 performance budgets or visual acceptance have been verified. Root owns runnable
 milestone builds, screenshots, user visual approval and the final checks.
+
+## Tool form declarations
+
+A tool owns one command draft. Its header declares its translated name and command icon through
+`solidcraft_ui_intent::tool::ToolHeader`. Its footer declares accept, cancel, and optional
+apply-and-continue actions through `ToolActions`. Validation and a pending operation determine
+whether the user can accept. The desktop host uses the same actions for the footer and viewport
+confirmation. Preferences, Parameters and the workspace windows use their own content providers.
+
+Tool controls are described by `solidcraft_ui_intent::form::Field`. The form
+crate has no windowing dependency. A frontend can inspect each element's role,
+identity, available choices, range, units, help, availability and children.
+Fields borrow a controller's draft for one presentation. Actions return intent
+to that controller, which owns previews, validation, undo and command dispatch.
+
+Use a stable semantic ID for each editable value. Translated labels, a field's
+position and the current mode are unsuitable as its identity. If two modes edit
+different quantities, give each quantity its own draft and project only the
+active one into the command. The UI can hide an inactive field or disable it
+when leaving its value visible explains the relationship. Reopening an existing
+feature initializes the active draft from its saved operation.
+
+`crates/ui-egui/src/tool_form.rs` maps the vocabulary to SolidCraft's UI kit.
+Domain code supplies field values and choices. Drawing coordinates, interaction
+regions and pointer handling belong to the renderer. Specialized graphics have
+named semantic inputs, such as a weld section and its editable dimensions. Another
+frontend can implement the same operation with its own interaction model.
+
+Reference fields declare ownership of settings and actions. Groups within them
+keep authored items, such as a flange segment, together under a stable ID.
+Advanced settings declare their priority. The builder chooses the reference
+card, heading and disclosure defaults. A range declares both endpoint roles.
+When a row cannot fit both editors, the builder gives each endpoint a labelled
+row with the same editor identity and bound value.
+
+Plugin commands project their input schemas into the same field vocabulary. The plugin
+controller owns defaults, conditions, validation and the command payload. The tool host
+renders the resulting fields and completion actions, including when a plugin form opens in
+its own floating window. Docked plugin workspace panels use the workspace panel runtime.
+
+The [tool panel inventory](tool-panel-audit.md) records where each family is
+entered and the behavior it needs. Regression tests exercise declaration
+validation, draft switching and command payloads. The UI architecture guard
+checks pure declarations and detects additional direct layout in audited
+production modules. Its per-function allowances list remaining hand-built UI.

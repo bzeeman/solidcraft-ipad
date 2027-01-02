@@ -51,7 +51,7 @@ impl GroundAo {
             return false;
         }
         let cam = solidcraft_viewport::Camera { up: self.up, ..Default::default() };
-        cam.to_frame(solidcore_record::Vec3::new(f64::from(back[0]), f64::from(back[1]), f64::from(back[2]))).z > 0.0
+        cam.to_frame(cad_values::Vec3::new(f64::from(back[0]), f64::from(back[1]), f64::from(back[2]))).z > 0.0
     }
 
     pub fn new(bounds: solidcraft_viewport::vec::Bounds, height: f64, up: solidcraft_viewport::UpAxis, radius: f32) -> Option<Self> {
@@ -69,7 +69,7 @@ impl GroundAo {
 
     /// Cover the preview plus the current frame's sampling margin. Invalid radii draw nothing.
     pub fn vertices_with_radius(&self, preview: Option<solidcraft_viewport::vec::Bounds>, radius: f32) -> Vec<u8> {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         if !radius.is_finite() || radius <= 0.0 {
             return Vec::new();
         }
@@ -133,7 +133,10 @@ fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -
             .create_view(&Default::default())
     };
     let drawn_and_read = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let depth = view("sc_ao_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    // Never read, but wgpu makes a depth buffer that is only drawn to a renderbuffer on OpenGL, and
+    // some drivers keep it attached when the scene's depth texture takes its place: the view then
+    // stays empty (#39089).
+    let depth = view("sc_ao_depth", wgpu::TextureFormat::Depth32Float, drawn_and_read);
     let values = view("sc_ao_values", wgpu::TextureFormat::R32Uint, drawn_and_read);
     let normals = view("sc_ao_normals", NORMAL_FORMAT, drawn_and_read);
     let raw = view("sc_ao_raw", TERM_FORMAT, drawn_and_read);
@@ -420,7 +423,7 @@ mod tests {
 
     #[test]
     fn receiver_visibility_follows_the_camera_side_in_both_up_axes() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::ZERO, max: Vec3::new(3.0, 4.0, 12.0) };
         for up in [solidcraft_viewport::UpAxis::Y, solidcraft_viewport::UpAxis::Z] {
             let cam = solidcraft_viewport::Camera { up, ..Default::default() };
@@ -434,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_growing_preview_keeps_the_current_sampling_margin_at_the_fixed_ground_height() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_viewport::vec::Bounds;
         let bounds = Bounds { min: Vec3::ZERO, max: Vec3::new(3.0, 4.0, 12.0) };
         let ground = GroundAo::new(bounds, -0.014, solidcraft_viewport::UpAxis::Z, 1.0).unwrap();

@@ -18,7 +18,7 @@
 //!
 //! **`GetPointsInFace` with more than one point** draws its V dither from
 //! `srand(time(NULL))` / `rand()` upstream and from the call's own seeded generator in the port
-//! (`plan/findings.md`); such cases record what does not depend on the draw: the
+//! such cases record what does not depend on the draw: the
 //! point count, the U values and, on a rectangular face, each V's grid slot
 //! (`round(v / dVInc)`, the dither being under half a slot).
 //!
@@ -361,8 +361,7 @@ fn sel(s: i64, n: usize) -> i64 {
 // ---- generation -------------------------------------------------------------------------
 
 /// The upstream `.smb` files used (all B-spline geometry).
-/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`; see
-/// `plan/findings.md`.)
+/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`.)
 const FILES: [&str; 15] = [
     "Mouse.smb",
     "Endcap.smb",
@@ -1734,6 +1733,7 @@ fn run_rust_op(b: &mut Brep, op: &OpIn) -> Result<Vec<f64>, Fail> {
                 Err(SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. }) => return Ok(vec![NULL_DEREF]),
                 Err(e) => o.extend([status_of(e)?, 0.0]),
             }
+            crate::dump::body(&k, "uv_trims", b);
             put_curve(&mut o, uv_of(b, Some(cur))?.as_ref())?;
             put_curve(&mut o, uv_of(b, Some(p))?.as_ref())?;
         }
@@ -2212,6 +2212,62 @@ impl UnitDiff for Runner {
 mod tests {
     use super::*;
 
+    /// The pole point on `sphere.smb` that `topology.face_p2` (`state[4..7]`) and
+    /// `topology.brep_p4` (`faces_values[9..12]`) record lies on the file's sphere (radius 5
+    /// about the origin) to `2.7e-15`, enclosed: `||p| - 5| = (|p|^2 - 25) / (|p| + 5)`, the
+    /// numerator summed exactly from exact squares, the rest in interval arithmetic. The
+    /// pole normal (`state[7..10]`) is the radial direction `p / |p|`, each component within
+    /// `gamma_5` (its rounding, at most 1 in magnitude).
+    #[test]
+    fn sphere_pole_points_lie_on_the_sphere() {
+        use crate::case::regression_case;
+        use crate::interval::{exact_sum, gamma_up, two_prod, Iv};
+        let off_sphere = |p: [f64; 3]| {
+            let mut terms: Vec<f64> = p
+                .iter()
+                .flat_map(|&c| <[f64; 2]>::from(two_prod(c, c)))
+                .collect();
+            terms.push(-25.0);
+            let [x, y, z] = p.map(Iv::exact);
+            let r = x.mul(x).add(y.mul(y)).add(z.mul(z)).sqrt();
+            exact_sum(&terms).div(r.add(Iv::exact(5.0))).mag()
+        };
+        let run = |runner: &dyn UnitDiff, case: &str| {
+            let out = runner
+                .run_rust(&regression_case(runner, case))
+                .expect("the run");
+            assert!(out.error.is_none(), "{case}: {:?}", out.error);
+            out
+        };
+        let mut points = Vec::new();
+        for case in [
+            "extra01050",
+            "points_file_sphere.smb_0",
+            "points_file_sphere.smb_1",
+            "points_file_sphere.smb_2",
+        ] {
+            let state = &run(&Runner, case).values["state"];
+            let p = [state[4], state[5], state[6]];
+            points.push((case, p));
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            for i in 0..3 {
+                let (n, radial) = (state[7 + i], p[i] / r);
+                assert!(
+                    (n - radial).abs() <= gamma_up(5),
+                    "{case}: normal[{i}] {n:e} against the radial {radial:e}"
+                );
+            }
+        }
+        for case in ["gen0000", "gen0009", "gen0042", "gen0043", "gen0142"] {
+            let faces = &run(&crate::units::topology_brep_p4::Runner, case).values["faces_values"];
+            points.push((case, [faces[9], faces[10], faces[11]]));
+        }
+        for (case, p) in points {
+            let off = off_sphere(p);
+            assert!(off < 2.7e-15, "{case}: {p:?} is {off:e} off the sphere");
+        }
+    }
+
     /// Nightly fuzz case `topology.face_p2/fuzz00020` (run 41040730716): a non-rational face
     /// surface (weights the marker `-f64::MAX`) with one weight set to 1, under a `best_uv`
     /// op, is refused instead of building the face on those weights.
@@ -2272,7 +2328,7 @@ mod tests {
     /// RAND_MAX)` of a row (none for one point), each to its rounding, so every point lies
     /// strictly inside the face's UV domain. The case's recorded row must be this sample's
     /// projection, its 3D points and normals the surface's there. The certified cases must
-    /// be exactly the [`POINTS_RECTANGULAR`] such cases, each with a committed golden row,
+    /// be exactly the [`POINTS_RECTANGULAR`] such cases, none of them known failing,
     /// and include every row of [`POINTS_MOVED`].
     #[test]
     fn rectangular_face_points_are_the_domain_grid() {
@@ -2282,15 +2338,8 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let golden = std::fs::read_to_string(
-            crate::case::repo_root().join("crates/goldens/expected/topology.face_p2.jsonl"),
-        )
-        .unwrap();
-        let golden: std::collections::BTreeSet<String> = golden
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| v.get("case")?.as_str().map(str::to_string))
-            .collect();
+        let known = crate::golden::known_failing(&crate::golden::default_dir(), "topology.face_p2")
+            .unwrap();
         // the dither's largest size in rows, and its rounding (the draw's floor is exact;
         // the subtraction, the product and the quotient round)
         let half = (RAND_MAX / 2.0).floor();
@@ -2381,7 +2430,10 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{name}: normal {p}: {e:?}"));
                 assert_eq!(r.pv[2 * p + 1], nrm, "{name}: normal {p}");
             }
-            assert!(golden.contains(name), "{name}: no committed golden row");
+            assert!(
+                !known.contains_key(name),
+                "{name}: certified but listed known failing"
+            );
             covered.insert(name.clone());
         }
         println!("POINTS_GRID covered {}: {covered:?}", covered.len());
@@ -2392,9 +2444,10 @@ mod tests {
     }
 
     /// extra00702 (WR-455's contact move, tangency-labs/solidcraft#17404): the internal
-    /// point of a rectangular-trimmed B-spline face over `[0, 1]^2` moves from the face's
-    /// constant-V line `v = 8/21` to its first one, `v = 1/21`: main's lines 1 to 7 met
-    /// the face's interior in no interval, the new row's first line does. PROVEN for both
+    /// point of a rectangular-trimmed B-spline face over `[0, 1]^2` moved from the face's
+    /// constant-V line `v = 8/21` to its first interior one, `v = 1/21`. Reprojecting
+    /// the sides shortened that line near the pole. The exact sides give the full
+    /// interval on the same line. PROVEN for all three
     /// points: the surface's `x` depends on `u` alone, strictly increasing (the net's `x`
     /// is `0.001 i`, so every derivative control point is positive), and its `y` is
     /// `(1 - N_0(u)) Y(v)` with `Y` strictly increasing (row 0 of the net is the origin,
@@ -2402,8 +2455,7 @@ mod tests {
     /// bisection finds the `u` with the point's `x`, then the `v` with its `y` there,
     /// and the surface point there is within 1e-15 of the point (far below the face's
     /// 1e-5 tolerance), at a `(u, v)` strictly inside the face, at least 0.01 from its
-    /// boundary. Class: equal (both are internal points; the new one is on the first line
-    /// `CalculateAnInternalPoint` tries).
+    /// boundary. All three are internal points.
     #[test]
     fn wr455_extra00702_internal_point_is_inside_the_face() {
         let case = crate::case::regression_case(&Runner, "extra00702");
@@ -2411,9 +2463,8 @@ mod tests {
         let state = run_rust(&i).unwrap().values["state"].clone();
         let now = Vec3::new(state[1], state[2], state[3]);
         assert_eq!(state[0], 0.0);
-        assert_eq!(
-            [now.x, now.y, now.z],
-            [5.997_856_171_225_904e-5, 5.011_072_986_310_686e-5, 6.674_095_540_413_089e-5]
+        let projected = Vec3::new(
+            5.997_856_171_225_904e-5, 5.011_072_986_310_686e-5, 6.674_095_540_413_089e-5,
         );
         let main = Vec3::new(8.501_171_443_409_645e-5, 1.955_087_294_908_429e-4, -2.533_443_274_855_833e-4);
 
@@ -2462,7 +2513,14 @@ mod tests {
             0.5 * (lo + hi)
         };
         let at = |u: f64, v: f64| s.evaluate_point(&k, Point2::new(u, v)).unwrap();
-        for (name, p, line) in [("new", now, 1.0 / 21.0), ("main", main, 8.0 / 21.0)] {
+        // The exact trims leave the entire first interior line, u in [0, 1].
+        // CalculateAnInternalPoint takes the point 45% along that interval.
+        assert_eq!(now, at(0.45, 1.0 / 21.0));
+        for (name, p, line) in [
+            ("exact", now, 1.0 / 21.0),
+            ("projected", projected, 1.0 / 21.0),
+            ("main", main, 8.0 / 21.0),
+        ] {
             let u = solve(&|u| at(u, 0.5).x, p.x);
             let v = solve(&|v| at(u, v).y, p.y);
             let d = at(u, v).distance(p);
